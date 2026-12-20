@@ -1,5 +1,5 @@
 ﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="386 16 770 770" width="512" height="512">
-  <!-- SplitHello mark: an S whose stroke splits around the DPI box. -->
+  <!-- Unfence mark: an S whose stroke splits around the DPI box. -->
   <g fill="none" stroke="#FF4F0A" stroke-width="48">
     <path d="M395 453 L560 453"/>
     <path d="M555 452 C 610 450, 640 312, 735 302 C 820 296, 900 373, 1040 373"/>

@@ -13,9 +13,9 @@
 
   <line x1="180" y1="150" x2="234" y2="150" stroke="#8c959f" stroke-width="2" marker-end="url(#arrow)"/>
 
-  <!-- SplitHello -->
+  <!-- Unfence -->
   <rect x="240" y="100" width="180" height="100" rx="12" fill="#1f6feb"/>
-  <text x="330" y="140" text-anchor="middle" font-size="18" font-weight="700" fill="#ffffff">SplitHello</text>
+  <text x="330" y="140" text-anchor="middle" font-size="18" font-weight="700" fill="#ffffff">Unfence</text>
   <text x="330" y="162" text-anchor="middle" font-size="12" fill="#dbe9ff">site adına bakar,</text>
   <text x="330" y="179" text-anchor="middle" font-size="12" fill="#dbe9ff">kararını hatırlar</text>
 

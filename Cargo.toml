@@ -1,4 +1,4 @@
-# Rust rewrite of SplitHello (see docs/rust-rewrite.md). The C++ build under
+# Rust rewrite of Unfence (see docs/rust-rewrite.md). The C++ build under
 # src/ stays the shipping product until each crate reaches parity.
 [workspace]
 resolver = "3"

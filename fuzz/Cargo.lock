@@ -76,24 +76,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
-name = "sh-adblock"
-version = "0.1.0"
-
-[[package]]
-name = "sh-proto"
-version = "0.1.0"
-
-[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
-name = "splithello-fuzz"
+name = "uf-adblock"
+version = "2.0.1"
+
+[[package]]
+name = "uf-proto"
+version = "2.0.1"
+
+[[package]]
+name = "unfence-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "sh-adblock",
- "sh-proto",
+ "uf-adblock",
+ "uf-proto",
 ]

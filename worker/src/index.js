@@ -1,4 +1,4 @@
-// SplitHello Worker - single source of truth.
+// Unfence Worker - single source of truth.
 //
 // This exact file is embedded into the client binary at build time
 // (see cmake/EmbedWorker.cmake) and is what `--setup` / `--redeploy` upload.

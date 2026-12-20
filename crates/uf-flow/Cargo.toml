@@ -1,0 +1,16 @@
+[package]
+name = "uf-flow"
+description = "Flow bookkeeping shared by the packet loop and the relay (port of TransparentFlow and PolicyRegistry)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+uf-proto = { path = "../uf-proto" }
+
+[dev-dependencies]
+uf-proto = { path = "../uf-proto", features = ["testing"] }
+
+[lints]
+workspace = true

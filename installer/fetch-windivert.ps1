@@ -1,5 +1,5 @@
 # Puts the WinDivert 2.2.2 x64 runtime (WinDivert.dll, WinDivert64.sys and
-# its license) next to splithello.exe. The official archive is pinned by
+# its license) next to unfence.exe. The official archive is pinned by
 # SHA-256, so a build can never silently ship different driver bytes.
 param(
     [string]$OutDir = (Join-Path $PSScriptRoot '..\target\release')

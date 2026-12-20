@@ -1,4 +1,4 @@
-# Builds dist\SplitHello-Setup-<version>.exe from an already built splithello.exe.
+# Builds dist\Unfence-Setup-<version>.exe from an already built unfence.exe.
 # Needs Inno Setup 6 (winget install JRSoftware.InnoSetup).
 param(
     # Defaults to the workspace version in Cargo.toml.
@@ -7,8 +7,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-if (-not (Test-Path (Join-Path $BuildDir 'splithello.exe'))) {
-    throw "splithello.exe not found in $BuildDir. Run: cargo build --release"
+if (-not (Test-Path (Join-Path $BuildDir 'unfence.exe'))) {
+    throw "unfence.exe not found in $BuildDir. Run: cargo build --release"
 }
 if (-not (Test-Path (Join-Path $BuildDir 'WinDivert64.sys'))) {
     & (Join-Path $PSScriptRoot 'fetch-windivert.ps1') -OutDir $BuildDir
@@ -26,7 +26,7 @@ if (-not $iscc) { throw 'Inno Setup 6 not found. Run: winget install JRSoftware.
 Add-Type -AssemblyName System.Drawing
 $gen = Join-Path $PSScriptRoot 'gen'
 New-Item -ItemType Directory -Force $gen | Out-Null
-$logo = [System.Drawing.Image]::FromFile((Resolve-Path (Join-Path $PSScriptRoot '..\assets\splithello-icon.png')))
+$logo = [System.Drawing.Image]::FromFile((Resolve-Path (Join-Path $PSScriptRoot '..\assets\unfence-icon.png')))
 
 function New-Canvas($width, $height) {
     $bitmap = New-Object System.Drawing.Bitmap $width, $height
@@ -50,7 +50,7 @@ foreach ($scale in 100, 200) {
     $font = New-Object System.Drawing.Font 'Segoe UI Semibold', (17 * $k), ([System.Drawing.FontStyle]::Regular), ([System.Drawing.GraphicsUnit]::Pixel)
     $center = New-Object System.Drawing.StringFormat
     $center.Alignment = 'Center'
-    $g.DrawString('SplitHello', $font, [System.Drawing.Brushes]::White,
+    $g.DrawString('Unfence', $font, [System.Drawing.Brushes]::White,
         (New-Object System.Drawing.RectangleF 0, (200 * $k), $panel.Width, (30 * $k)), $center)
     $panel.Save("$gen\wizard-$scale.bmp", [System.Drawing.Imaging.ImageFormat]::Bmp)
     $g.Dispose(); $panel.Dispose()
@@ -64,5 +64,5 @@ foreach ($scale in 100, 200) {
 }
 $logo.Dispose()
 
-& $iscc "/DAppVersion=$Version" "/DBuildDir=$((Resolve-Path $BuildDir).Path)" (Join-Path $PSScriptRoot 'splithello.iss')
+& $iscc "/DAppVersion=$Version" "/DBuildDir=$((Resolve-Path $BuildDir).Path)" (Join-Path $PSScriptRoot 'unfence.iss')
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }

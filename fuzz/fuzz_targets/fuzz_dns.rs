@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use sh_proto::dns;
+use uf_proto::dns;
 
 fuzz_target!(|data: &[u8]| {
     let mut query = dns::Query::default();

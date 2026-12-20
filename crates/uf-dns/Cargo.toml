@@ -1,0 +1,25 @@
+[package]
+name = "uf-dns"
+description = "Encrypted DNS (public DoH resolvers, optional Cloudflare Worker) and the transparent DNS proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+uf-adblock = { path = "../uf-adblock" }
+uf-core = { path = "../uf-core" }
+uf-flow = { path = "../uf-flow" }
+uf-net = { path = "../uf-net" }
+uf-proto = { path = "../uf-proto" }
+serde_json = "1"
+socket2 = "0.6"
+tokio = { version = "1", features = ["net", "time", "rt", "macros", "sync"] }
+tracing = "0.1"
+
+[dev-dependencies]
+uf-proto = { path = "../uf-proto", features = ["testing"] }
+tokio = { version = "1", features = ["full"] }
+
+[lints]
+workspace = true

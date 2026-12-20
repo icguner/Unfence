@@ -1,7 +1,7 @@
 # cargo-fuzz targets for the Rust parsers (nightly + Linux in CI). Kept out of
 # the main workspace so stable `cargo test --workspace` never builds libFuzzer.
 [package]
-name = "splithello-fuzz"
+name = "unfence-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -11,8 +11,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-sh-proto = { path = "../crates/sh-proto" }
-sh-adblock = { path = "../crates/sh-adblock" }
+uf-proto = { path = "../crates/uf-proto" }
+uf-adblock = { path = "../crates/uf-adblock" }
 
 [workspace]
 

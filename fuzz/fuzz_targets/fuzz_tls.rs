@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use sh_proto::tls::{ClientHello, ParseStatus, classify_server_response, looks_like_tls_record, parse_client_hello};
+use uf_proto::tls::{ClientHello, ParseStatus, classify_server_response, looks_like_tls_record, parse_client_hello};
 
 fuzz_target!(|data: &[u8]| {
     let mut hello = ClientHello::default();

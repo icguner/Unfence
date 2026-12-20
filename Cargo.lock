@@ -2846,127 +2846,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sh-adblock"
-version = "2.0.1"
-
-[[package]]
-name = "sh-core"
-version = "2.0.1"
-dependencies = [
- "base64",
- "chrono",
- "serde_json",
- "tracing",
- "tracing-subscriber",
- "windows",
-]
-
-[[package]]
-name = "sh-divert"
-version = "2.0.1"
-dependencies = [
- "sh-adblock",
- "sh-core",
- "sh-flow",
- "sh-proto",
- "sh-strategy",
- "tracing",
- "windows",
-]
-
-[[package]]
-name = "sh-dns"
-version = "2.0.1"
-dependencies = [
- "serde_json",
- "sh-adblock",
- "sh-core",
- "sh-flow",
- "sh-net",
- "sh-proto",
- "socket2",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "sh-engine"
-version = "2.0.1"
-dependencies = [
- "sh-adblock",
- "sh-core",
- "sh-divert",
- "sh-dns",
- "sh-flow",
- "sh-net",
- "sh-proto",
- "sh-setup",
- "sh-strategy",
- "tokio",
- "tracing",
- "windows",
-]
-
-[[package]]
-name = "sh-flow"
-version = "2.0.1"
-dependencies = [
- "sh-proto",
-]
-
-[[package]]
-name = "sh-net"
-version = "2.0.1"
-dependencies = [
- "reqwest",
- "rustls",
- "rustls-platform-verifier",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "sh-proto"
-version = "2.0.1"
-
-[[package]]
-name = "sh-setup"
-version = "2.0.1"
-dependencies = [
- "serde_json",
- "sh-core",
- "sh-net",
- "tokio",
- "tracing",
- "windows",
-]
-
-[[package]]
-name = "sh-strategy"
-version = "2.0.1"
-dependencies = [
- "serde_json",
- "sh-core",
- "sh-flow",
- "sh-proto",
- "tracing",
-]
-
-[[package]]
-name = "sh-ui"
-version = "2.0.1"
-dependencies = [
- "eframe",
- "sh-core",
- "sh-divert",
- "sh-engine",
- "sh-net",
- "sh-strategy",
- "tracing",
- "windows",
-]
-
-[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3130,15 +3009,6 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "splithello"
-version = "2.0.1"
-dependencies = [
- "embed-resource",
- "sh-engine",
- "sh-ui",
 ]
 
 [[package]]
@@ -3494,6 +3364,136 @@ dependencies = [
  "memoffset",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "uf-adblock"
+version = "2.0.1"
+
+[[package]]
+name = "uf-core"
+version = "2.0.1"
+dependencies = [
+ "base64",
+ "chrono",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
+]
+
+[[package]]
+name = "uf-divert"
+version = "2.0.1"
+dependencies = [
+ "tracing",
+ "uf-adblock",
+ "uf-core",
+ "uf-flow",
+ "uf-proto",
+ "uf-strategy",
+ "windows",
+]
+
+[[package]]
+name = "uf-dns"
+version = "2.0.1"
+dependencies = [
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tracing",
+ "uf-adblock",
+ "uf-core",
+ "uf-flow",
+ "uf-net",
+ "uf-proto",
+]
+
+[[package]]
+name = "uf-engine"
+version = "2.0.1"
+dependencies = [
+ "tokio",
+ "tracing",
+ "uf-adblock",
+ "uf-core",
+ "uf-divert",
+ "uf-dns",
+ "uf-flow",
+ "uf-net",
+ "uf-proto",
+ "uf-setup",
+ "uf-strategy",
+ "windows",
+]
+
+[[package]]
+name = "uf-flow"
+version = "2.0.1"
+dependencies = [
+ "uf-proto",
+]
+
+[[package]]
+name = "uf-net"
+version = "2.0.1"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "uf-proto"
+version = "2.0.1"
+
+[[package]]
+name = "uf-setup"
+version = "2.0.1"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uf-core",
+ "uf-net",
+ "windows",
+]
+
+[[package]]
+name = "uf-strategy"
+version = "2.0.1"
+dependencies = [
+ "serde_json",
+ "tracing",
+ "uf-core",
+ "uf-flow",
+ "uf-proto",
+]
+
+[[package]]
+name = "uf-ui"
+version = "2.0.1"
+dependencies = [
+ "eframe",
+ "tracing",
+ "uf-core",
+ "uf-divert",
+ "uf-engine",
+ "uf-net",
+ "uf-strategy",
+ "windows",
+]
+
+[[package]]
+name = "unfence"
+version = "2.0.1"
+dependencies = [
+ "embed-resource",
+ "uf-engine",
+ "uf-ui",
 ]
 
 [[package]]

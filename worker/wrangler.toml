@@ -1,4 +1,4 @@
-name = "splithello-relay"
+name = "unfence-relay"
 main = "src/index.js"
 compatibility_date = "2024-09-23"
 compatibility_flags = ["nodejs_compat"]
@@ -10,7 +10,7 @@ send_metrics = false
 # /resolve and /tunnel request - an unauthenticated deployment would be an open
 # DNS proxy and an open TCP relay billed to this account.
 #
-# `splithello.exe --setup` generates one and pipes it directly to Wrangler's
+# `unfence.exe --setup` generates one and pipes it directly to Wrangler's
 # `secret put` command; it is never placed on a command line or temporary file.
 # When deploying by hand, set it yourself:
 #

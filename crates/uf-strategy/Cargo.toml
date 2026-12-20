@@ -1,0 +1,17 @@
+[package]
+name = "uf-strategy"
+description = "Passive per-site learning for the packet engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1"
+uf-core = { path = "../uf-core" }
+uf-flow = { path = "../uf-flow" }
+uf-proto = { path = "../uf-proto" }
+tracing = "0.1"
+
+[lints]
+workspace = true

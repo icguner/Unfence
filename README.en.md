@@ -1,13 +1,13 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <img src="assets/logo.svg" width="96" alt="SplitHello logo">
+  <img src="assets/logo.svg" width="96" alt="Unfence logo">
 </picture>
 
-# SplitHello
+# Unfence
 
 [Türkçe](README.md) · English
 
-Censorship bypass and AdGuard-style ad blocking for Windows, in one small app. No VPN, no proxy server in the middle.
+Censorship bypass and AdGuard-style ad blocking for Windows, in one small app. No VPN, no proxy server in the middle. Formerly SplitHello.
 
 - **Opens blocked sites.** Beats SNI-based DPI by learning, per network and hostname, which sites are blocked and which packet trick opens them, and fixes poisoned DNS with encrypted lookups at the provider you pick.
 - **Blocks ads, trackers and threats** in every application, at the DNS and TLS level, with HaGeZi lists. No browser extension.
@@ -22,7 +22,7 @@ Turkish ISPs block sites in two ways:
 1. **DNS poisoning.** A blocked hostname resolves to a fake IP.
 2. **SNI inspection.** A DPI box reads the hostname in the TLS ClientHello and kills the connection.
 
-SplitHello deals with both, and connects to the destination directly: there is no VPN and no remote server on the data path.
+Unfence deals with both, and connects to the destination directly: there is no VPN and no remote server on the data path.
 
 ```
 app ----------------------- TCP/443 -----------------------> destination
@@ -78,10 +78,10 @@ What it cannot do: cookie banners and other in-page elements are part of the pag
 
 Beating SNI inspection is not enough if the site never resolves to the right address. Many ISPs poison DNS and intercept plain UDP/53 to any server.
 
-With **Şifreli DNS** on, SplitHello captures UDP/53 on your machine and answers it itself:
+With **Şifreli DNS** on, Unfence captures UDP/53 on your machine and answers it itself:
 
 ```
-app --DNS query--> WinDivert --> SplitHello --HTTPS (DoH)--> the provider you picked
+app --DNS query--> WinDivert --> Unfence --HTTPS (DoH)--> the provider you picked
                                       |                         then the others, then your Worker
                                       '-- answers the app with the real result
 ```
@@ -125,13 +125,13 @@ Bounded by design: the engine holds no connections and no buffers; every table (
 
 ## Install
 
-Download [SplitHello-Setup.exe](https://github.com/icguner/SplitHello/releases/latest/download/SplitHello-Setup.exe) (always the latest release; older ones are on the [releases page](https://github.com/icguner/SplitHello/releases)) and run it (Windows 10/11 x64). It installs to `C:\Program Files\SplitHello` and registers the **SplitHello** service; this is the only time administrator rights are asked for. The tray then starts with Windows as your normal user and starts the service, without a UAC prompt.
+Download [Unfence-Setup.exe](https://github.com/icguner/Unfence/releases/latest/download/Unfence-Setup.exe) (always the latest release; older ones are on the [releases page](https://github.com/icguner/Unfence/releases)) and run it (Windows 10/11 x64). It installs to `C:\Program Files\Unfence` and registers the **Unfence** service; this is the only time administrator rights are asked for. The tray then starts with Windows as your normal user and starts the service, without a UAC prompt.
 
 Nothing else needs setting up: protection starts with the tray.
 
 Double-click the tray icon for the panel: **DPI** (learned sites), **Reklam Engelleme**, **DNS** (encrypted DNS, provider, optional Worker), **Uygulamalar** (process rules) and **Kayıtlar** (log).
 
-Settings and learned sites live in `C:\ProgramData\SplitHello`, readable only by SYSTEM, administrators and the user who installed it. The uninstaller removes the service and asks before deleting them. An existing v1 setup (`%APPDATA%\splithello`) is migrated on install.
+Settings and learned sites live in `C:\ProgramData\SplitHello` (the folder keeps the project's former name so upgrades keep their state), readable only by SYSTEM, administrators and the user who installed it. The uninstaller removes the service and asks before deleting them. An existing v1 setup (`%APPDATA%\unfence`) is migrated on install.
 
 <details>
 <summary>Command-line options</summary>
@@ -174,7 +174,7 @@ If the engine cannot start, the tray shows the reason: DNS port in use, WinDiver
 
 ## Compared with others
 
-| | GoodbyeDPI | AdGuard for Windows | SplitHello |
+| | GoodbyeDPI | AdGuard for Windows | Unfence |
 |---|---|---|---|
 | DPI bypass | Fixed packet tricks | No | Baseline first, learned profiles per network |
 | Poisoned DNS | Not handled | Its own DNS servers | Encrypted DNS at a provider you pick, your own Worker as fallback |
@@ -188,7 +188,7 @@ If the engine cannot start, the tray shows the reason: DNS port in use, WinDiver
 - Worker endpoints require a bearer secret; with none configured the Worker refuses requests.
 - There is no listening proxy. The only local socket is the DNS proxy of encrypted DNS, which answers only queries WinDivert reflected to it; it is not an open resolver.
 - The service is installed only from a folder standard users cannot modify. Interactive users may start, stop, query and reload it, but not reconfigure it, so it cannot be pointed at another binary.
-- The Worker secret is stored with DPAPI (machine scope, in the access-restricted service folder). The Cloudflare login stays in Wrangler's keyring; SplitHello never reads it. Wrangler is pinned to an exact version.
+- The Worker secret is stored with DPAPI (machine scope, in the access-restricted service folder). The Cloudflare login stays in Wrangler's keyring; Unfence never reads it. Wrangler is pinned to an exact version.
 - Fail-open: if the packet loop or the DNS reader dies, the filter is removed and traffic returns to normal.
 - Learned sites stay on your machine and are never uploaded.
 
@@ -200,12 +200,12 @@ Requirements: Rust 1.99 (pinned in `rust-toolchain.toml`) and the Windows SDK (f
 cargo build --release
 cargo test --workspace
 installer\fetch-windivert.ps1      # WinDivert 2.2.2 runtime next to the exe, SHA-256 pinned
-installer\build.ps1                # dist\SplitHello-Setup-<version>.exe
+installer\build.ps1                # dist\Unfence-Setup-<version>.exe
 ```
 
-`splithello.exe` needs `WinDivert.dll` and `WinDivert64.sys` beside it. The installer script needs [Inno Setup 6](https://jrsoftware.org/isinfo.php) and fetches WinDivert itself if it is missing.
+`unfence.exe` needs `WinDivert.dll` and `WinDivert64.sys` beside it. The installer script needs [Inno Setup 6](https://jrsoftware.org/isinfo.php) and fetches WinDivert itself if it is missing.
 
-The workspace is split by layer: `sh-proto` (TLS, DNS, QUIC parsing and packet builders), `sh-strategy` (passive per-site learning), `sh-flow` (path lengths, DNS reflection registry, QUIC), `sh-core` (config, logging), `sh-adblock`, `sh-net` (HTTPS client), `sh-dns`, `sh-divert` (WinDivert loop and process scope), `sh-engine` (composition, service), `sh-setup` (Cloudflare setup), `sh-ui` (tray, panel). Parsers are fuzzed with cargo-fuzz (`fuzz/`); CI runs fmt, clippy, the tests and a short fuzz pass on every push.
+The workspace is split by layer: `uf-proto` (TLS, DNS, QUIC parsing and packet builders), `uf-strategy` (passive per-site learning), `uf-flow` (path lengths, DNS reflection registry, QUIC), `uf-core` (config, logging), `uf-adblock`, `uf-net` (HTTPS client), `uf-dns`, `uf-divert` (WinDivert loop and process scope), `uf-engine` (composition, service), `uf-setup` (Cloudflare setup), `uf-ui` (tray, panel). Parsers are fuzzed with cargo-fuzz (`fuzz/`); CI runs fmt, clippy, the tests and a short fuzz pass on every push.
 
 ## Not done yet
 
