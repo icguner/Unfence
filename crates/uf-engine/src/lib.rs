@@ -10,6 +10,7 @@ pub mod win;
 use options::Action;
 
 pub use uf_core::paths::config_dir;
+pub use uf_setup::wait_for_enter;
 
 /// Engine runs and one-shot commands; returns the process exit code. The
 /// binary sends tray, panel and startup-task launches to `uf-ui` instead.
@@ -31,7 +32,7 @@ pub fn run(options: options::Options) -> i32 {
         _ => {
             eprintln!(
                 "--restore-proxy Rust surumunde yok (yalniz WinDivert oncesi eski surumlerin \
-                 kalintisi); C++ unfence.exe ile calistirin."
+                 kalintisi); C++ splithello.exe (v1.0.1) ile calistirin."
             );
             1
         }
@@ -39,7 +40,7 @@ pub fn run(options: options::Options) -> i32 {
 }
 
 fn list_strategies() {
-    println!("Paket profilleri (--strategy <ad>; ilki varsayilan):\n");
+    println!("Paket profilleri (--strategy <ad>):\n");
     for (name, _) in uf_proto::packet::PROFILES {
         println!("  {name}");
     }
@@ -68,10 +69,7 @@ fn setup_only(action: Action) -> i32 {
         }
         uf_setup::redeploy(&mut config, &dir)
     } else {
-        let done = uf_setup::run_setup(&mut config, &dir);
-        // The console belongs to the tray-launched child and closes on exit.
-        uf_setup::wait_for_enter();
-        done
+        uf_setup::run_setup(&mut config, &dir)
     };
     if done { 0 } else { 1 }
 }

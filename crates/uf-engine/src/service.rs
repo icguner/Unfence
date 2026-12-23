@@ -46,6 +46,49 @@ fn needs_user_action(code: u32) -> bool {
     matches!(code, 12 | 13 | 16)
 }
 
+/// Windows crashed repeatedly, so the driver was not loaded.
+const EXIT_AFTER_CRASHES: u32 = 17;
+const CRASHES: usize = 2;
+const CRASH_WINDOW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Its date: blue screens before it no longer count.
+const CRASHES_SEEN_FILE: &str = "crashes-seen";
+
+/// Blue screens Windows recorded within `window`.
+fn blue_screens(window: Duration) -> usize {
+    let query = format!(
+        "/q:*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and EventID=41 and \
+         TimeCreated[timediff(@SystemTime) <= {}]] and \
+         EventData[Data[@Name='BugcheckCode']!='0']]",
+        window.as_millis()
+    );
+    crate::engine::system_tool("wevtutil.exe", &["qe", "System", &query, "/f:xml"])
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .map_or(0, |output| {
+            String::from_utf8_lossy(&output.stdout)
+                .matches("<Event ")
+                .count()
+        })
+}
+
+/// The service starts with Windows: were our driver, or another one it does
+/// not get along with, behind a blue screen, every boot could bring the next.
+/// shortcut: counts blue screens of any cause; read the faulting module from
+/// the dump if this turns protection off for unrelated ones.
+fn crashed_repeatedly(dir: &std::path::Path) -> bool {
+    let since_seen = std::fs::metadata(dir.join(CRASHES_SEEN_FILE))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .unwrap_or(CRASH_WINDOW);
+    blue_screens(since_seen.min(CRASH_WINDOW)) >= CRASHES
+}
+
+/// The user chose Start: earlier blue screens no longer hold the engine back.
+fn forget_crashes(dir: &std::path::Path) {
+    let _ = uf_core::fsutil::write_atomic(dir.join(CRASHES_SEEN_FILE), b"1");
+}
+
 fn report(state: SERVICE_STATUS_CURRENT_STATE, exit_code: u32, wait_hint_ms: u32) {
     let handle = STATUS.load(Ordering::SeqCst);
     if handle == 0 {
@@ -101,7 +144,7 @@ unsafe extern "system" fn handler(
     }
 }
 
-unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+unsafe extern "system" fn service_main(argc: u32, _argv: *mut PWSTR) {
     // SAFETY: registers our static handler for the service started by the SCM.
     let Ok(handle) =
         (unsafe { RegisterServiceCtrlHandlerExW(w!("SplitHello"), Some(handler), None) })
@@ -110,10 +153,21 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     };
     STATUS.store(handle.0 as isize, Ordering::SeqCst);
     report(SERVICE_START_PENDING, 0, START_LIMIT.as_millis() as u32);
-    if let Some(dir) = crate::config_dir() {
+    let dir = crate::config_dir();
+    if let Some(dir) = &dir {
         uf_core::logging::init(false, Some(&dir.join(uf_core::paths::LOG_FILE)));
+        // Only the user's own Start passes an argument after the name. Noted
+        // here: not every user may write to the folder.
+        if argc > 1 {
+            forget_crashes(dir);
+        }
     }
-    let code = supervise();
+    let code = if dir.is_some_and(|dir| crashed_repeatedly(&dir)) {
+        tracing::error!("Windows son gunlerde birden cok mavi ekran verdi; surucu yuklenmedi");
+        EXIT_AFTER_CRASHES
+    } else {
+        supervise()
+    };
     tracing::info!("Unfence hizmeti durdu (kod {code})");
     report(SERVICE_STOPPED, code, 0);
 }
@@ -224,5 +278,20 @@ pub fn run() -> i32 {
             );
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "reads this PC's System event log"]
+    fn counts_the_blue_screens_in_the_event_log() {
+        println!(
+            "7 days: {}, 60 days: {}",
+            blue_screens(CRASH_WINDOW),
+            blue_screens(Duration::from_secs(60 * 24 * 60 * 60))
+        );
     }
 }

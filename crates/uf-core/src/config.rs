@@ -49,7 +49,8 @@ pub const DNS_PROVIDERS: [DnsProvider; 4] = [
     DnsProvider {
         id: "adguard",
         name: "AdGuard",
-        host: "94.140.14.14",
+        // Their unfiltered address: what is blocked is up to our own lists.
+        host: "94.140.14.140",
         json_path: "/resolve",
     },
     DnsProvider {
@@ -78,6 +79,8 @@ pub struct Config {
     pub dns_mode: DnsMode,
     /// Id from `DNS_PROVIDERS`; always a known one after load.
     pub dns_provider: String,
+    /// Packet profile forced on every site; empty means per-site learning.
+    pub dpi_strategy: String,
     pub process_include: Vec<String>,
     pub process_exclude: Vec<String>,
     pub ad_block: bool,
@@ -110,6 +113,7 @@ impl Default for Config {
             shared_secret: String::new(),
             dns_mode: DnsMode::Worker,
             dns_provider: DNS_PROVIDERS[0].id.into(),
+            dpi_strategy: String::new(),
             process_include: Vec::new(),
             process_exclude: Vec::new(),
             ad_block: true,
@@ -206,14 +210,17 @@ impl Config {
     pub fn load_from(&mut self, dir: &Path) -> bool {
         self.load_failed = false;
         let path = Self::path_in(dir);
-        let Some(bytes) = fsutil::read_all(&path) else {
-            // A missing file is a fresh install; an existing unreadable one must
-            // not be overwritten by defaults.
-            self.load_failed = path.exists();
-            if self.load_failed {
-                tracing::error!("Config okunamadi (dosya var): {}", path.display());
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            // Only a missing file is a fresh install; one that cannot be read
+            // (no permission included) must not be overwritten by defaults.
+            Err(error) => {
+                self.load_failed = error.kind() != std::io::ErrorKind::NotFound;
+                if self.load_failed {
+                    tracing::error!("Config okunamadi: {}: {error}", path.display());
+                }
+                return false;
             }
-            return false;
         };
         let json = match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(map)) => map,
@@ -245,6 +252,7 @@ impl Config {
         self.dns_provider = DNS_PROVIDERS[dns_provider_index(&get_string(&json, "dns_provider"))]
             .id
             .into();
+        self.dpi_strategy = get_string(&json, "dpi_strategy");
 
         self.process_include = read_process_rules(&json, "process_include");
         self.process_exclude = read_process_rules(&json, "process_exclude");
@@ -293,7 +301,7 @@ impl Config {
         let content = format!(
             "{{\n  \"shared_secret_dpapi\": {},\n  \"account_id\": {},\n  \"worker_name\": {},\n  \
              \"worker_url\": {},\n  \"dns_mode\": \"{dns_mode}\",\n  \"dns_provider\": {},\n  \
-             \"process_include\": {},\n  \
+             \"dpi_strategy\": {},\n  \"process_include\": {},\n  \
              \"process_exclude\": {},\n  \"ad_block\": {},\n  \"ad_block_allow\": {},\n  \
              \"ad_block_lists\": {}\n}}\n",
             quote(&protected_secret),
@@ -301,6 +309,7 @@ impl Config {
             quote(&self.worker_name),
             quote(&self.worker_url),
             quote(&self.dns_provider),
+            quote(&self.dpi_strategy),
             string_array(&self.process_include),
             string_array(&self.process_exclude),
             self.ad_block,
@@ -458,6 +467,7 @@ mod tests {
         assert_eq!(config.worker_name, DEFAULT_WORKER_NAME);
         assert_eq!(config.dns_mode, DnsMode::System);
         assert_eq!(config.dns_provider, "cloudflare"); // missing: the first provider
+        assert!(config.dpi_strategy.is_empty()); // missing: automatic learning
         // Keys of the relay builds (split delay, probe timeout, tunnel) are ignored.
         assert!(config.ad_block); // absent means on
         assert_eq!(config.ad_block_allow, ["a.com"]); // stops at a non-string
@@ -472,6 +482,8 @@ mod tests {
         assert_eq!(load(&dir).dns_provider, "adguard");
         write(&dir, r#"{"dns_provider": "quad9"}"#);
         assert_eq!(load(&dir).dns_provider, "cloudflare");
+        write(&dir, r#"{"dpi_strategy": "packet-seqovl"}"#);
+        assert_eq!(load(&dir).dpi_strategy, "packet-seqovl");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -481,6 +493,7 @@ mod tests {
         let config = Config {
             process_include: vec!["chrome.exe".into()],
             dns_provider: "dnssb".into(),
+            dpi_strategy: "packet-reverse".into(),
             ..Config::default()
         };
         config.save_to(&dir).unwrap();
@@ -492,6 +505,7 @@ mod tests {
             "worker_url",
             "dns_mode",
             "dns_provider",
+            "dpi_strategy",
             "process_include",
             "process_exclude",
             "ad_block\"",

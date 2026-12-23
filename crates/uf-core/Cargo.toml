@@ -17,12 +17,16 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 version = "0.62"
 features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_NetworkListManager",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
     "Win32_System_Memory",
+    "Win32_System_SystemInformation",
 ]
 
 [lints]

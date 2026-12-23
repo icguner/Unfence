@@ -8,10 +8,12 @@ publish.workspace = true
 
 [dependencies]
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
+uf-adblock = { path = "../uf-adblock" }
 uf-core = { path = "../uf-core" }
 uf-divert = { path = "../uf-divert" }
 uf-engine = { path = "../uf-engine" }
 uf-net = { path = "../uf-net" }
+uf-proto = { path = "../uf-proto" }
 uf-strategy = { path = "../uf-strategy" }
 tracing = "0.1"
 
@@ -26,6 +28,7 @@ features = [
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Services",
     "Win32_System_Threading",
     "Win32_UI_Shell",

@@ -3368,11 +3368,11 @@ dependencies = [
 
 [[package]]
 name = "uf-adblock"
-version = "2.0.1"
+version = "2.1.0"
 
 [[package]]
 name = "uf-core"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "base64",
  "chrono",
@@ -3384,7 +3384,7 @@ dependencies = [
 
 [[package]]
 name = "uf-divert"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "tracing",
  "uf-adblock",
@@ -3397,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "uf-dns"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "serde_json",
  "socket2",
@@ -3408,11 +3408,12 @@ dependencies = [
  "uf-flow",
  "uf-net",
  "uf-proto",
+ "windows",
 ]
 
 [[package]]
 name = "uf-engine"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "tokio",
  "tracing",
@@ -3430,14 +3431,14 @@ dependencies = [
 
 [[package]]
 name = "uf-flow"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "uf-proto",
 ]
 
 [[package]]
 name = "uf-net"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "reqwest",
  "rustls",
@@ -3448,11 +3449,11 @@ dependencies = [
 
 [[package]]
 name = "uf-proto"
-version = "2.0.1"
+version = "2.1.0"
 
 [[package]]
 name = "uf-setup"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "serde_json",
  "tokio",
@@ -3464,7 +3465,7 @@ dependencies = [
 
 [[package]]
 name = "uf-strategy"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "serde_json",
  "tracing",
@@ -3475,21 +3476,23 @@ dependencies = [
 
 [[package]]
 name = "uf-ui"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "eframe",
  "tracing",
+ "uf-adblock",
  "uf-core",
  "uf-divert",
  "uf-engine",
  "uf-net",
+ "uf-proto",
  "uf-strategy",
  "windows",
 ]
 
 [[package]]
 name = "unfence"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "embed-resource",
  "uf-engine",

@@ -33,6 +33,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 pub const WINDOW_CLASS: PCWSTR = w!("Unfence.TrayWindow");
 /// Posted by the panel after it saved settings the engine reads at start.
 pub const MESSAGE_RESTART_ENGINE: u32 = WM_APP + 4;
+const MESSAGE_QUERY_STATE: u32 = WM_APP + 5; // answers an EngineState + 1
 
 const TRAY_CALLBACK: u32 = WM_APP + 1;
 const STARTUP_QUERIED: u32 = WM_APP + 2; // wParam: 1 enabled, 0 disabled
@@ -83,11 +84,16 @@ fn state_text(state: EngineState) -> &'static str {
 pub fn failure_reason(code: u32) -> Option<&'static str> {
     Some(match code {
         11 => "DNS relay portu başka bir uygulama tarafından kullanılıyor.",
-        12 => {
+        12 | 18 => {
             "WinDivert açılamadı. WinDivert.dll ve WinDivert64.sys exe ile aynı klasörde olmalı; \
-             antivirüs sürücüyü engelliyor olabilir."
+             antivirüs sürücüyü engelliyor ya da başka bir program eski bir WinDivert yüklemiş \
+             olabilir."
         }
         13 => "Süreç filtresindeki include kuralları geçersiz. Panelden düzeltin veya boşaltın.",
+        17 => {
+            "Windows son günlerde birkaç kez mavi ekran verdi. Sebebi bir ağ sürücüsü (Unfence, \
+             AdGuard, antivirüs, VPN) olabilir diye koruma açılmadı; internet normal çalışıyor."
+        }
         15 => "Tray kontrol kanalı açılamadı.",
         16 => "Yapılandırma dosyası okunamadı.",
         ENGINE_KILLED_EXIT_CODE => "Ağ motoru 10 saniye içinde yanıt vermedi ve sonlandırıldı.",
@@ -98,7 +104,7 @@ pub fn failure_reason(code: u32) -> Option<&'static str> {
 
 /// Restarting cannot fix a missing driver or a bad configuration.
 pub fn needs_user_action(code: u32) -> bool {
-    matches!(code, 12 | 13 | 16 | DLL_NOT_FOUND)
+    matches!(code, 12 | 13 | 16 | 17 | DLL_NOT_FOUND)
 }
 
 fn wide<const N: usize>(text: &str) -> [u16; N] {
@@ -453,12 +459,18 @@ impl Tray {
             STARTUP_QUERIED => self.startup_enabled = wparam.0 != 0,
             STARTUP_CHANGED => self.startup_changed(wparam.0, lparam.0 != 0),
             MESSAGE_RESTART_ENGINE => self.restart_engine_for_configuration(),
+            MESSAGE_QUERY_STATE => return Some(LRESULT(self.state as isize + 1)),
             WM_COMMAND => self.command((wparam.0 & 0xFFFF) as u32),
             WM_TIMER if wparam.0 == POLL_TIMER => self.poll(),
             WM_QUERYENDSESSION => return Some(LRESULT(1)),
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
-                    self.request_exit();
+                    // The service protects whoever signs in next, too.
+                    if self.service.is_some() {
+                        self.destroy();
+                    } else {
+                        self.request_exit();
+                    }
                 }
             }
             WM_CLOSE => self.request_exit(),
@@ -469,7 +481,13 @@ impl Tray {
 
     fn command(&mut self, command: u32) {
         match command {
-            COMMAND_START => self.start_engine(false),
+            COMMAND_START => {
+                // start_engine then finds it running already.
+                if let Some(service) = &self.service {
+                    service.start(true);
+                }
+                self.start_engine(false);
+            }
             COMMAND_STOP => {
                 self.configuration_restart_pending = false; // an explicit stop wins
                 self.request_stop();
@@ -557,7 +575,7 @@ impl Tray {
             );
             separator(menu);
 
-            // Written by the engine: "#total<TAB>N", then "host<TAB>count".
+            // Written by the engine: "#name<TAB>N" lines, then "host<TAB>count".
             self.recent_blocked.clear();
             if config.ad_block
                 && let Ok(submenu) = CreatePopupMenu()
@@ -574,7 +592,8 @@ impl Tray {
                         title = format!("Reklam engeli ({} engellendi)", count.trim());
                         continue;
                     }
-                    if self.recent_blocked.len() == RECENT_BLOCKED_CHOICES {
+                    if host.starts_with('#') || self.recent_blocked.len() == RECENT_BLOCKED_CHOICES
+                    {
                         continue;
                     }
                     let id = COMMAND_ALLOW_BASE as usize + self.recent_blocked.len();
@@ -596,7 +615,11 @@ impl Tray {
                 menu,
                 checked(self.startup_enabled),
                 COMMAND_STARTUP as usize,
-                "Windows ile başlat",
+                if self.service.is_some() {
+                    "Simgeyi Windows ile göster"
+                } else {
+                    "Windows ile başlat"
+                },
             );
             append(
                 menu,
@@ -664,7 +687,7 @@ impl Tray {
             self.budget.reset();
         }
         if let Some(service) = &self.service {
-            if service.start() {
+            if service.start(false) {
                 self.set_state(EngineState::Starting);
             } else {
                 self.set_state(EngineState::Failed);
@@ -726,11 +749,7 @@ impl Tray {
             Err(error) => {
                 tracing::error!("Ag motoru baslatilamadi: {error}");
                 self.set_state(EngineState::Failed);
-                self.balloon(
-                    "Unfence başlatılamadı",
-                    "Ağ motoru açılamadı.",
-                    NIIF_ERROR,
-                );
+                self.balloon("Unfence başlatılamadı", "Ağ motoru açılamadı.", NIIF_ERROR);
             }
         }
     }
@@ -963,7 +982,7 @@ impl Tray {
             self.balloon(
                 "Unfence başlatılamadı",
                 &format!(
-                    "{} Düzelttikten sonra Başlat seçin.",
+                    "{} Yeniden denemek için Başlat seçin.",
                     reason.unwrap_or("Ağ motoru başlatılamadı.")
                 ),
                 NIIF_ERROR,
@@ -1059,10 +1078,14 @@ impl Tray {
         use crate::startup::StartupResult;
         if result == StartupResult::Ok as usize {
             self.startup_enabled = target;
-            let text = if target {
-                "Windows ile otomatik başlangıç açıldı."
-            } else {
-                "Windows ile otomatik başlangıç kapatıldı."
+            // The service starts with Windows by itself; this is about the icon.
+            let text = match (self.service.is_some(), target) {
+                (true, true) => "Simge oturum açılınca görünecek.",
+                (true, false) => {
+                    "Simge oturum açılınca görünmeyecek. Koruma yine Windows ile başlar."
+                }
+                (false, true) => "Windows ile otomatik başlangıç açıldı.",
+                (false, false) => "Windows ile otomatik başlangıç kapatıldı.",
             };
             self.balloon("Unfence", text, NIIF_INFO);
         } else if result == StartupResult::UnsafeLocation as usize {
@@ -1084,7 +1107,16 @@ impl Tray {
 
     fn open_panel(&mut self) {
         if self.panel.is_some() {
-            return; // already open; the panel keeps itself in front when focused
+            // SAFETY: finds and raises the panel's window; winit names its class so.
+            unsafe {
+                if let Ok(window) = FindWindowW(w!("Window Class"), w!("Unfence")) {
+                    if IsIconic(window).as_bool() {
+                        let _ = ShowWindow(window, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(window);
+                }
+            }
+            return;
         }
         let Some(executable) = exe() else {
             return;
@@ -1208,9 +1240,58 @@ pub fn notify_tray_restart() -> bool {
     }
 }
 
+/// Starts or stops the engine from the panel, as the tray's own menu does.
+pub fn set_engine(on: bool) {
+    let command = if on { COMMAND_START } else { COMMAND_STOP };
+    // SAFETY: finds and posts to the tray's message-only window.
+    if let Ok(window) = unsafe { FindWindowW(WINDOW_CLASS, None) } {
+        post(window, WM_COMMAND, command as usize, 0);
+    }
+}
+
+/// The engine's state as the tray knows it: None without a tray, `last` when
+/// the tray is busy (its menu is open).
+pub fn engine_state(last: Option<EngineState>) -> Option<EngineState> {
+    let mut answer = 0usize;
+    // SAFETY: a query without pointers; `answer` outlives the call.
+    unsafe {
+        let window = FindWindowW(WINDOW_CLASS, None).ok()?;
+        SendMessageTimeoutW(
+            window,
+            MESSAGE_QUERY_STATE,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            200,
+            Some(&mut answer),
+        );
+    }
+    state_from_answer(answer).or(last)
+}
+
+fn state_from_answer(answer: usize) -> Option<EngineState> {
+    [
+        EngineState::Stopped,
+        EngineState::Starting,
+        EngineState::Running,
+        EngineState::Stopping,
+        EngineState::Failed,
+    ]
+    .into_iter()
+    .find(|state| *state as usize + 1 == answer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_panel_reads_the_state_the_tray_answers() {
+        assert_eq!(state_from_answer(0), None);
+        for state in [EngineState::Running, EngineState::Failed] {
+            assert_eq!(state_from_answer(state as usize + 1), Some(state));
+        }
+    }
 
     #[test]
     fn exit_codes_map_like_the_cpp_tray() {

@@ -18,6 +18,9 @@ use windows::core::w;
 /// Default service DACL plus start/stop/status/user-control for interactive users.
 const SERVICE_SDDL: &str = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)\
                             (A;;CCLCSWLOCRRC;;;AU)(A;;CCLCSWRPWPLOCRRC;;;IU)";
+/// Started first at boot: the filtering engine WinDivert needs, and the event
+/// log that tells whether Windows crashed.
+const NEEDED_SERVICES: &str = "BFE/EventLog";
 const STATE_FILES: [&str; 3] = ["config.json", "strategies.json", "adblock-allow.txt"];
 
 fn system_tool(name: &str) -> std::path::PathBuf {
@@ -47,16 +50,11 @@ fn migrate(shared: &Path) {
     let Some(user) = uf_core::paths::user_dir().filter(|d| d.is_dir()) else {
         return;
     };
-    let lists = std::fs::read_dir(&user)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("adblock-") && name.ends_with(".txt"));
-    for name in STATE_FILES.iter().map(|n| n.to_string()).chain(lists) {
-        let source = user.join(&name);
+    for name in STATE_FILES {
+        let source = user.join(name);
         if source.is_file()
-            && let Err(error) = std::fs::copy(&source, shared.join(&name))
+            && let Err(error) = std::fs::read(&source)
+                .and_then(|content| uf_core::fsutil::write_atomic(shared.join(name), &content))
         {
             eprintln!("{name} tasinamadi: {error}");
         }
@@ -67,6 +65,37 @@ fn migrate(shared: &Path) {
         let _ = config.save_to(shared);
     }
     println!("Ayarlar {} klasorune tasindi.", shared.display());
+}
+
+/// SYSTEM and Administrators full; the user may add files and change those
+/// there, but not delete or empty the folder. An empty one could be turned
+/// into a link, and the service would follow it as SYSTEM.
+fn protect(shared: &Path, user: &str) -> bool {
+    let folder = shared.to_string_lossy().into_owned();
+    let marker_path = shared.join(".keep");
+    let marker = marker_path.to_string_lossy().into_owned();
+    let folder_right = format!("{user}:(RD,WD,REA,X,RA,RC,S)");
+    let file_right = format!("{user}:(OI)(IO)M");
+    let icacls = |arguments: &[&str]| run("icacls.exe", arguments) == Some(0);
+    icacls(&[&folder, "/setowner", "*S-1-5-32-544"])
+        && icacls(&[
+            &folder,
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            &folder_right,
+        ])
+        // Made and locked before new files become the user's to change.
+        && uf_core::fsutil::write_atomic(&marker_path, b"").is_ok()
+        && icacls(&[
+            &marker,
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:F",
+            "*S-1-5-32-544:F",
+        ])
+        && icacls(&[&folder, "/grant", &file_right])
 }
 
 pub fn install() -> i32 {
@@ -82,35 +111,27 @@ pub fn install() -> i32 {
     let Some(shared) = uf_core::paths::shared_dir() else {
         return 1;
     };
+    // Any user may create this name in ProgramData first, also as a link that
+    // would send what the service writes somewhere else.
+    if std::fs::symlink_metadata(&shared).is_ok_and(|m| m.is_symlink()) {
+        let _ = std::fs::remove_dir(&shared);
+    }
     if let Err(error) = std::fs::create_dir_all(&shared) {
         eprintln!("{} olusturulamadi: {error}", shared.display());
         return 1;
     }
-    // Not inherited from ProgramData (where every user may create files):
-    // SYSTEM and Administrators full, the installing user modify.
-    let Some(user) = crate::startup::current_user() else {
+    let Some(user) = crate::startup::session_user() else {
         return 1;
     };
-    let dir = shared.to_string_lossy().into_owned();
-    let user_grant = format!("{user}:(OI)(CI)M");
-    if run(
-        "icacls.exe",
-        &[
-            &dir,
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:(OI)(CI)F",
-            "*S-1-5-32-544:(OI)(CI)F",
-            &user_grant,
-        ],
-    ) != Some(0)
-    {
-        eprintln!("{dir} izinleri ayarlanamadi.");
+    if !protect(&shared, &user) {
+        eprintln!("{} izinleri ayarlanamadi.", shared.display());
         return 1;
     }
     migrate(&shared);
 
     let binary = format!("\"{}\" --service", exe.display());
+    // At boot, before logon: apps opened before the tray would otherwise get
+    // the ISP's poisoned DNS answers and keep them for their TTL.
     let exists = run("sc.exe", &["query", SERVICE_NAME]) == Some(0);
     let registered = if exists {
         run(
@@ -121,7 +142,9 @@ pub fn install() -> i32 {
                 "binPath=",
                 &binary,
                 "start=",
-                "demand",
+                "auto",
+                "depend=",
+                NEEDED_SERVICES,
                 "DisplayName=",
                 "Unfence",
             ],
@@ -135,7 +158,9 @@ pub fn install() -> i32 {
                 "binPath=",
                 &binary,
                 "start=",
-                "demand",
+                "auto",
+                "depend=",
+                NEEDED_SERVICES,
                 "DisplayName=",
                 "Unfence",
             ],
@@ -255,9 +280,18 @@ impl Control {
         Some(Status { state, exit_code })
     }
 
-    pub fn start(&self) -> bool {
-        // SAFETY: valid handle, no arguments.
-        unsafe { StartServiceW(self.service, None) }.is_ok()
+    /// `by_user`: chosen in the menu or the panel, so earlier blue screens no
+    /// longer hold the service back; it takes any argument for that.
+    pub fn start(&self, by_user: bool) -> bool {
+        use windows::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING;
+        let argument = [w!("--by-user")];
+        let arguments = by_user.then_some(&argument[..]);
+        // SAFETY: valid handle and static strings.
+        match unsafe { StartServiceW(self.service, arguments) } {
+            Ok(()) => true,
+            // Started at boot before the tray's logon start.
+            Err(error) => error.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult(),
+        }
     }
 
     fn control(&self, code: u32) -> bool {

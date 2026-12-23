@@ -278,7 +278,9 @@ pub fn build_resets(packet: &[u8], p: &Parsed) -> Option<(Vec<u8>, Vec<u8>)> {
         return None;
     }
     let tcp = p.transport_offset;
-    let payload_len = (packet.len() - p.payload_offset) as u32;
+    // A SYN takes one sequence number of its own.
+    let length =
+        (packet.len() - p.payload_offset) as u32 + u32::from(tcp_flags(packet, p) & TCP_SYN != 0);
     let sequence = tcp_sequence(packet, p);
     let acknowledged = packet[tcp + 8..tcp + 12].to_vec();
     let (client_port, server_port) = (source_port(packet, p), destination_port(packet, p));
@@ -294,7 +296,7 @@ pub fn build_resets(packet: &[u8], p: &Parsed) -> Option<(Vec<u8>, Vec<u8>)> {
     set_source_port(&mut to_client, p, server_port);
     set_destination_port(&mut to_client, p, client_port);
     to_client[tcp + 4..tcp + 8].copy_from_slice(&acknowledged);
-    to_client[tcp + 8..tcp + 12].copy_from_slice(&sequence.wrapping_add(payload_len).to_be_bytes());
+    to_client[tcp + 8..tcp + 12].copy_from_slice(&sequence.wrapping_add(length).to_be_bytes());
     fix_checksums(&mut to_client, p);
     Some((to_server, to_client))
 }

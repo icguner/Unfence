@@ -28,8 +28,18 @@ fn engine_arguments(args: &[String]) -> Vec<String> {
 /// A console-subsystem exe launched from Explorer gets its own console;
 /// detaching closes it without hiding a terminal the user launched us from.
 pub fn detach_console() {
-    // SAFETY: detaching from the console has no preconditions.
-    let _ = unsafe { windows::Win32::System::Console::FreeConsole() };
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::{
+        FreeConsole, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    // SAFETY: detaching from the console has no preconditions. Without the old
+    // handles a setup window started from here reads and writes its own console.
+    unsafe {
+        let _ = FreeConsole();
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let _ = SetStdHandle(which, HANDLE::default());
+        }
+    }
 }
 
 /// Tray launch (port of the tray branch of `main`): elevate once, refuse a
@@ -66,7 +76,23 @@ pub fn run_tray(args: &[String]) -> i32 {
     if startup::task_exists() == Some(true) {
         let _ = startup::set_enabled(true);
     }
-    tray::run(engine_arguments(args))
+    let arguments = engine_arguments(args);
+    if service::installed() && !arguments.is_empty() {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
+        // SAFETY: modal message box with static strings.
+        unsafe {
+            MessageBoxW(
+                None,
+                windows::core::w!(
+                    "Koruma Windows hizmeti olarak çalışıyor; komut satırı seçenekleri ona \
+                     uygulanmaz. Ayarları panelden değiştirin."
+                ),
+                windows::core::w!("Unfence"),
+                MB_OK | MB_ICONWARNING,
+            )
+        };
+    }
+    tray::run(arguments)
 }
 
 #[cfg(test)]

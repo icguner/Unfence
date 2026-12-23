@@ -1,129 +1,49 @@
-<div align="center">
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <img src="assets/logo.svg" width="128" alt="Unfence logosu">
+  <img src="assets/logo.svg" width="96" alt="Unfence logosu">
 </picture>
 
 # Unfence
 
-Türkiye'deki erişim engellerini kendiliğinden aşan, reklam ve izleyicileri engelleyen Windows uygulaması. Eski adı SplitHello.
+Türkiye'deki DNS ve DPI engellerini aşan, bütün uygulamalarda reklam ve izleyici engelleyen Windows uygulaması. Eski adı SplitHello.
 
-**[Unfence'i indir (Windows 10/11)](https://github.com/icguner/Unfence/releases/latest/download/Unfence-Setup.exe)**
+**[İndir (Windows 10/11, x64)](https://github.com/icguner/Unfence/releases/latest/download/Unfence-Setup.exe)** · [English](README.en.md)
 
-[Tüm sürümler](https://github.com/icguner/Unfence/releases) · [Nasıl çalışır](#nasıl-çalışır) · [Sık sorulanlar](#sık-sorulan-sorular) · [English](README.en.md)
+<img src="docs/images/panel.png" width="640" alt="Unfence paneli, Özet sayfası">
 
-</div>
+## Ne yapar
 
-<p align="center">
-  <img src="docs/images/panel-koruma.png" width="49%" alt="Panel: Reklam Engelleme">
-</p>
-
-## Öne çıkanlar
-
-| | |
-|---|---|
-| **Engelli siteleri açar** | Erişimi engellenmiş siteler ayar yapmadan açılır. Hangi sitenin hangi yöntemle açıldığını öğrenir ve hatırlar. |
-| **Reklam ve izleyici engeller** | Tarayıcıda, oyunda ve diğer bütün uygulamalarda çalışır; eklenti gerekmez. |
-| **Kur ve unut** | Windows ile açılır. Yönetici izni yalnızca kurulumda bir kez istenir. |
-| **Hafif** | Yaklaşık 27 MB bellek kullanır. Oyun ve sesli sohbet trafiğine dokunmaz. |
-
-## Türkiye'de siteler nasıl engelleniyor?
-
-İnternet sağlayıcıları iki yöntem kullanır. Unfence ikisini de aşar.
-
-| Engel | Ne olur? | Unfence ne yapar? |
-|---|---|---|
-| **DNS engeli** | Site adresini sorduğunda sağlayıcı yanlış adres döner, site açılmaz. | Sorguyu şifreleyip seçtiğin DNS sağlayıcısına sorar ve gerçek adresi alır. |
-| **DPI (SNI) engeli** | Bağlanırken gönderilen site adını sağlayıcının cihazı okur ve bağlantıyı keser. | Asıl bağlantıdan hemen önce, cihaza ulaşan ama siteye varmadan sönen sahte bir site adı gönderir. Cihaz onu okur, gerçek adı engellemez. |
-
-## Nasıl çalışır?
-
-<p align="center">
-  <img src="docs/images/nasil-calisir.svg" width="100%" alt="Unfence bağlantıları üç yola ayırır: normal siteler olduğu gibi gider, engelli sitelerde site adı gizlenir, reklam ve zararlı siteler engellenir.">
-</p>
-
-1. Her bağlantı önce **hiç değiştirilmeden** geçer. Çalışıyorsa Unfence karışmaz.
-2. Sağlayıcı bağlantıyı keserse site engelli sayılır; o siteye sonraki bağlantıda sahte site adı yöntemi uygulanır.
-3. Çalışan yöntem o ağ ve o site için kaydedilir; site bundan sonra ilk denemede açılır.
-
-Bağlantılar uygulaman ile site arasında kalır: Unfence araya girmez, yalnızca bağlantının ilk paketine dokunur. Engelli bir siteye ilk giriş bu yüzden bir kez başarısız olabilir; sayfayı yenilemek yeterlidir.
-
-## Şifreli DNS
-
-Site adresleri şifreli olarak (DoH) seçtiğin sağlayıcıya sorulur: Cloudflare, Google, AdGuard veya DNS.SB. Paneldeki **DNS** sayfasından seçilir; kurulum gerekmez. Seçtiğin sağlayıcı cevap vermezse sırayla diğerleri denenir. Hiçbiri cevap vermezse sorgular geçici olarak sistemin kendi DNS'ine bırakılır ve sağlayıcılar geri gelince şifreli DNS kendiliğinden devam eder.
-
-### Yedek Worker (isteğe bağlı)
-
-Bu sağlayıcıların hepsine erişimin engellendiği ağlar için kendi ücretsiz Cloudflare hesabında küçük bir program (Worker) kurabilirsin. Yalnızca diğer sağlayıcılar cevap vermediğinde kullanılır.
-
-<p align="center">
-  <img src="docs/images/worker.svg" width="100%" alt="Adres sorguları şifreli HTTPS ile kendi Worker'ına gider; sayfa trafiği ise Worker'a uğramadan doğrudan siteye gider.">
-</p>
-
-- **Sağlayıcı DNS'e karışamaz.** Gördüğü şey, kendi `workers.dev` adresine yapılan sıradan bir HTTPS bağlantısıdır.
-- **Trafiğin oradan geçmez.** Sayfalar, videolar ve mesajlar doğrudan bilgisayarından siteye gider.
-- **Hesap senin.** Ortak bir sunucu yoktur. Worker rastgele bir gizli anahtarla korunur, başkası kullanamaz.
-- **Ücretsiz.** Cloudflare'in ücretsiz planı normal kullanım için yeterlidir.
-
-Worker, DNS sayfasındaki **Kurulumu başlat** ile kurulur. Tarayıcıda Cloudflare hesabına giriş yapıp izin vermen yeterlidir; bu adım için [Node.js](https://nodejs.org) kurulu olmalıdır.
-
-Şifreli DNS'i tray menüsünden veya DNS sayfasından kapatabilirsin. Site adı engeli yine aşılır, ancak DNS ile engellenen siteler açılmayabilir.
+- **DPI engeli:** Bir site engelliyse bunu ilk bağlantıda fark eder, sonraki bağlantılarda site adını sağlayıcının cihazından gizler. Çalışan yöntemi ağ ve site bazında hatırlar. Engelli olmayan sitelere dokunmaz.
+- **DNS engeli:** Adres sorgularını şifreleyip Cloudflare, Google, AdGuard veya DNS.SB'ye sorar. Biri yanıt vermezse diğerine geçer.
+- **Reklam ve izleyiciler:** [HaGeZi](https://github.com/hagezi/dns-blocklists) ve [AdGuard](https://github.com/AdguardTeam/AdGuardSDNSFilter) listelerindeki adresleri tarayıcıda, oyunda ve diğer uygulamalarda engeller. Listeler her gün güncellenir.
 
 ## Kurulum
 
-1. [Unfence-Setup.exe](https://github.com/icguner/Unfence/releases/latest/download/Unfence-Setup.exe) dosyasını indir ve çalıştır. Bağlantı her zaman en yeni sürümü indirir. Yönetici izni yalnızca bu adımda istenir.
-2. Kurulum bitti. Saatin yanındaki simge koruma durumunu gösterir, çift tıklayınca panel açılır.
+Kurulum dosyasını çalıştır, sonra ayar yapman gerekmez. Yönetici izni yalnızca kurulumda istenir. Saatin yanındaki simgeye çift tıklayınca panel açılır.
 
-Windows SmartScreen uyarı verirse **Ek bilgi → Yine de çalıştır** ile devam edebilirsin. Sürümler henüz imzalı değildir; kaynak kodun tamamı bu depodadır.
+Sürümler henüz imzalı değil. SmartScreen uyarırsa **Ek bilgi → Yine de çalıştır** seç.
 
-## Koruma özellikleri
+## Sınırlar
 
-Paneldeki **Reklam Engelleme** ve **DNS** sayfalarından açılıp kapatılır.
+- Reklam içerikle aynı adresten geliyorsa ayrılamaz: YouTube, Twitch, Spotify, Instagram. Tarayıcıda bunlar için uBlock Origin gibi bir eklenti gerekir.
+- IP adresi engellenmiş siteler açılmaz.
+- Engelli bir siteye ilk giriş bir kez başarısız olabilir. Sayfayı yenile.
 
-| Özellik | Engellenenler |
-|---|---|
-| Reklam engelleme | Banner, video ve açılır pencere reklamları. Hafif, Normal, Pro ve Pro++ seviyeleri vardır. |
-| İzleyici koruması | Windows ve Office telemetrisi, web izleyicileri |
-| Rahatsız edici öğeler | Açılır pencere reklam ağları |
-| Şifreli DNS | Bütün adres sorguları seçtiğin sağlayıcıya şifreli gider |
-| Gezinme güvenliği | Zararlı yazılım, dolandırıcılık ve sahte alışveriş siteleri |
-| Ebeveyn denetimi | Kumar ve yetişkin içerik (varsayılan olarak kapalı) |
+## Sorun giderme
 
-Listeler [HaGeZi](https://github.com/hagezi/dns-blocklists) projesinden alınır ve günde en fazla bir kez güncellenir. Yanlışlıkla engellenen bir site panelden veya tray menüsünden **Serbest bırak** ile açılabilir.
+- **Yanlışlıkla engellenen site:** Panelin **Özet** sayfasında **İzin ver** seç. Orada yoksa adresini **Reklam Engelleme** sayfasındaki izin listesine ekle.
+- **Sorun çıkaran uygulama:** Paneldeki **Uygulamalar** sayfasında hariç tut. Reklam engeli hariç tutulan uygulamada da geçerlidir; gereken adrese izin ver.
+- **Antivirüs uyarısı:** Unfence paketleri [WinDivert](https://github.com/basil00/WinDivert) sürücüsüyle yakalar. Bazı antivirüsler bu sürücüyü tehdit sayar.
+- **Mavi ekran:** WinDivert, başka ağ sürücüleriyle çakışabilir. AdGuard for Windows ve bazı Kaspersky sürümleri için bildirilmiş çökmeler var. Windows bir haftada iki kez mavi ekran verirse Unfence kendiliğinden başlamaz; simgenin menüsünden **Başlat** ile açılır.
+- **DNS sağlayıcılarının hepsi engelliyse:** **DNS** sayfasından kendi ücretsiz Cloudflare hesabına yedek bir Worker kurabilirsin. [Node.js](https://nodejs.org) 20+ gerekir.
 
-## Performans
+## Gizlilik
 
-| Ölçüm | Değer |
-|---|---|
-| Bellek | Yaklaşık 27 MB; bütün listeler açıkken 40 MB'ın altında |
-| Bağlantıya eklenen gecikme | Yok; bağlantılar Unfence'in içinden geçmez |
-| Engelli bir siteyi ilk kez açmak | İlk bağlantı bir kez başarısız olur, sonrakiler doğrudan açılır |
-| Önceki sürüme göre | Yarı bellek, beşte bir iş parçacığı |
+Unfence'in sunucusu yoktur ve veri toplamaz. Adres sorguların seçtiğin DNS sağlayıcısına gider. Ayarlar ve öğrenilen siteler `C:\ProgramData\SplitHello` klasöründe kalır.
 
-## Sık sorulan sorular
+## Derleme
 
-**VPN mi?**
-Hayır. Trafiğin başka bir ülkeye veya sunucuya gitmez, IP adresin değişmez. Yalnızca bağlantının engellenen kısmı değiştirilir.
-
-**Oyunları veya sesli sohbeti etkiler mi?**
-Hayır. Yalnızca HTTPS (443) trafiğine bakılır; oyun ve ses trafiği olduğu gibi geçer.
-
-**Her engeli aşar mı?**
-Türkiye'de en yaygın olan DNS ve site adı (SNI) tabanlı engellerin büyük çoğunluğunu aşar. Bir sitenin IP adresi doğrudan engellenmişse Unfence onu açamaz.
-
-**Güvenli mi?**
-Kaynak kodu açıktır. Unfence'in kendi sunucusu yoktur ve hiçbir veri toplamaz. Şifreli DNS açıkken sorduğun site adları, her DNS hizmetinde olduğu gibi, seçtiğin sağlayıcıya gider. Öğrenilen siteler yalnızca kendi bilgisayarında tutulur. Worker'ın gizli anahtarı Windows'un şifreleme altyapısıyla saklanır. Unfence bir hata nedeniyle durursa trafik normal yoluna döner, internet kesilmez.
-
-**Çerez uyarılarını da kapatır mı?**
-Hayır. Çerez uyarıları sayfanın içindedir; bunlar için bir tarayıcı eklentisi gerekir.
-
-**Nasıl kaldırılır?**
-Ayarlar → Uygulamalar → Unfence → Kaldır. Ayarların silinip silinmeyeceği ayrıca sorulur.
-
-## Geliştiriciler için
-
-Mimari, ölçüm ayrıntıları, komut satırı seçenekleri ve derleme adımları [İngilizce README](README.en.md)'de yer alır.
+Rust ve Windows SDK gerekir. Kurulum dosyası için ayrıca [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 ```
 cargo build --release
@@ -131,6 +51,8 @@ installer\fetch-windivert.ps1
 installer\build.ps1
 ```
 
+Komut satırı seçenekleri: `unfence.exe --help`
+
 ## Lisans
 
-MIT. WinDivert kendi lisansıyla (LGPLv3/GPLv2) dağıtılır. HaGeZi listeleri (GPL-3.0) çalışma sırasında indirilir, paketin içinde yer almaz.
+MIT. WinDivert LGPLv3/GPLv2 ile dağıtılır. HaGeZi ve AdGuard listeleri GPL-3.0'dır ve çalışırken indirilir.

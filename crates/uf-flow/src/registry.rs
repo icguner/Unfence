@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::PeerAddr;
 
@@ -66,13 +67,25 @@ impl Pending {
 #[derive(Default)]
 pub struct DatagramRegistry {
     inner: Mutex<Pending>,
+    observed: AtomicU64,
+    claimed: AtomicU64,
 }
 
 impl DatagramRegistry {
+    /// (queries reflected, queries that arrived) since start. The second one
+    /// standing still means something drops them on the way, as a firewall does.
+    pub fn counts(&self) -> (u64, u64) {
+        (
+            self.observed.load(Ordering::Relaxed),
+            self.claimed.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn observe(&self, server: PeerAddr, client_port: u16, now_ms: u64) {
         if client_port == 0 {
             return;
         }
+        self.observed.fetch_add(1, Ordering::Relaxed);
         let mut inner = lock(&self.inner);
         inner.prune_if_due(now_ms);
         if let Some((pending, expires)) = inner.entries.get_mut(&(server, client_port)) {
@@ -102,6 +115,7 @@ impl DatagramRegistry {
             inner.entries.remove(&key);
             return false;
         }
+        self.claimed.fetch_add(1, Ordering::Relaxed);
         *pending -= 1;
         if *pending == 0 {
             inner.entries.remove(&key);

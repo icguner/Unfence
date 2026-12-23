@@ -19,10 +19,20 @@ fn main() {
         Action::UninstallService => uf_ui::service::uninstall(),
         Action::Run if options.tray_mode() => uf_ui::run_tray(&args),
         _ => {
-            let reconfigured = matches!(options.action, Action::SetupOnly | Action::Redeploy);
+            let action = options.action;
             let code = uf_engine::run(options);
-            if code == 0 && reconfigured {
+            // Also after a failure: a deployment that could not be verified
+            // has replaced the secret already.
+            if matches!(
+                action,
+                Action::SetupOnly | Action::Redeploy | Action::ForgetStrategies
+            ) {
                 reload_running_engine();
+            }
+            if code != 0 && matches!(action, Action::SetupOnly | Action::Redeploy) {
+                // The console closes on exit, and the reason with it. The tray or
+                // the panel reports a success.
+                uf_engine::wait_for_enter();
             }
             code
         }
@@ -30,8 +40,9 @@ fn main() {
     std::process::exit(code);
 }
 
-/// Setup and redeploy rotate the Worker secret: an engine still holding the
-/// old one would be refused until it gave up. The tray restarts the engine it
+/// Setup and redeploy rotate the Worker secret, and an engine still holding
+/// the old one would be refused; one that still holds the forgotten sites
+/// would write them back. The tray restarts the engine it
 /// supervises; without a tray the service is asked directly. A launcher that
 /// reloads again afterwards (tray, panel) only costs one more quick restart.
 fn reload_running_engine() {

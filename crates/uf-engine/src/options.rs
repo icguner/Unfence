@@ -165,12 +165,11 @@ pub fn print_usage() {
          \x20 --setup              Cloudflare hesabini bagla ve worker deploy et\n\
          \x20 --redeploy           Worker kodunu guncelle, gizli anahtari yenile\n\
          \x20 --worker <url>       Worker URL (config yerine manuel belirt)\n\
-         \x20 --strategy <ad>      Paket profili (varsayilan: packet-autottl)\n\
+         \x20 --strategy <ad>      Butun sitelere tek paket profili (varsayilan: site basina ogrenme)\n\
          \x20 --quic-mode <mod>    allow (varsayilan), adaptive veya block\n\
          \x20 --allow-quic         Eski ad; --quic-mode allow ile ayni\n\
          \x20 --include-process <desen>  Yalniz eslesen exe yollarini isle (tekrarlanabilir)\n\
          \x20 --exclude-process <desen>  Eslesen exe yollarini atla (tekrarlanabilir)\n\
-         \x20 --restore-proxy      Cokme sonrasi kalan proxy yedegini geri yukle ve cik\n\
          \x20 --enable-startup     'Windows ile baslat' gorevini olustur ve cik\n\
          \x20 --forget-token       Eski surumden kalan API token alanini sil ve cik\n\
          \x20 --forget-strategies  Ogrenilen alan adi stratejilerini sifirla ve cik\n\

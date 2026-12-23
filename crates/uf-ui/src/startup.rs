@@ -94,8 +94,29 @@ pub fn location_is_admin_only(path: &Path) -> bool {
     security::location_needs_admin_to_modify(path)
 }
 
-pub fn current_user() -> Option<String> {
-    security::current_user_id()
+/// The user signed in to this session. Not always the one this process runs
+/// as: Setup may have been elevated with another account's password.
+pub fn session_user() -> Option<String> {
+    use windows::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SESSION, WTS_INFO_CLASS, WTSDomainName, WTSFreeMemory,
+        WTSQuerySessionInformationW, WTSUserName,
+    };
+    let query = |class: WTS_INFO_CLASS| {
+        let mut text = windows::core::PWSTR::null();
+        let mut bytes = 0u32;
+        // SAFETY: on success `text` is a null-terminated string to be freed.
+        unsafe {
+            WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, class, &mut text, &mut bytes)
+                .ok()?;
+            let value = text.to_string().ok();
+            WTSFreeMemory(text.0.cast());
+            value.filter(|v| !v.is_empty())
+        }
+    };
+    match (query(WTSDomainName), query(WTSUserName)) {
+        (Some(domain), Some(user)) => Some(format!("{domain}\\{user}")),
+        _ => security::current_user_id(),
+    }
 }
 
 /// None: the Task Scheduler did not answer in time.
@@ -427,12 +448,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_session_user_is_who_runs_the_tests() {
+        assert_eq!(
+            session_user().map(|u| u.to_lowercase()),
+            security::current_user_id().map(|u| u.to_lowercase())
+        );
+    }
+
+    #[test]
     fn task_xml_escapes_and_points_at_the_exe() {
         let xml = task_xml("C:\\Program Files\\Unfence\\unfence.exe", "PC\\A&B");
         assert!(xml.contains("<UserId>PC\\A&amp;B</UserId>"));
-        assert!(
-            xml.contains("<Command>\"C:\\Program Files\\Unfence\\unfence.exe\"</Command>")
-        );
+        assert!(xml.contains("<Command>\"C:\\Program Files\\Unfence\\unfence.exe\"</Command>"));
         assert!(xml.contains("<WorkingDirectory>C:\\Program Files\\Unfence</WorkingDirectory>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
     }

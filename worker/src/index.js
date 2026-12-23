@@ -1,8 +1,7 @@
 // Unfence Worker - single source of truth.
 //
 // This exact file is embedded into the client binary at build time
-// (see cmake/EmbedWorker.cmake) and is what `--setup` / `--redeploy` upload.
-// Editing it here is enough; there is no second copy in the C++ sources.
+// (crates/uf-setup) and is what `--setup` / `--redeploy` upload.
 // `wrangler deploy` from the worker/ directory uploads the same code.
 //
 // Endpoints
@@ -14,25 +13,16 @@
 //                      failed and the answer must not be cached for a full TTL.
 //                      502 only when both lookups failed.
 //   POST /dns-query  - RFC 8484 wire-format relay (any record type)
-//   GET  /tunnel     - WebSocket-to-TCP relay, used only as a fallback
 //
-// /resolve, /dns-query and /tunnel all require
-// `Authorization: Bearer <SHARED_SECRET>`.
+// /resolve and /dns-query require `Authorization: Bearer <SHARED_SECRET>`.
 // SHARED_SECRET is a secret_text binding written at deploy time. If it is
 // missing the Worker fails closed: an unauthenticated deployment is an open
-// DNS proxy and an open TCP relay against the account's quota.
+// DNS proxy against the account's quota.
 //
 // Rate limiting: the account-wide RATE_LIMITER binding is consulted only AFTER
 // authentication (each binding call is billed work; unauthenticated floods are
 // cut off earlier by the cheap per-isolate failed-auth counter below).
-//
-// Note for maintainers: avoid backtick template literals in this file. It is
-// embedded into a C++ raw string via CMake, and plain concatenation keeps that
-// pipeline free of surprises.
 
-import { connect } from 'cloudflare:sockets';
-
-const ALLOWED_PORTS = new Set([80, 443, 853]);
 const MAX_HOSTNAME_LENGTH = 253;
 const HOSTNAME_PATTERN =
   /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\.?$/i;
@@ -54,12 +44,6 @@ const localHits = new Map();
 const AUTH_FAIL_WINDOW_MS = 60000;
 const AUTH_FAIL_MAX = 30;
 const authFailures = new Map();
-
-// /tunnel limits. Generous for real use (TLS to a handful of sites), but a
-// leaked secret can no longer pin a socket open or move unbounded data.
-const TUNNEL_IDLE_MS = 120000;
-const TUNNEL_MAX_BYTES = 512 * 1024 * 1024;
-const TUNNEL_MAX_PENDING_BYTES = 4 * 1024 * 1024;
 
 function jsonResponse(body, status) {
   return new Response(JSON.stringify(body), {
@@ -317,144 +301,6 @@ async function handleDnsQuery(request) {
   }
 }
 
-function handleTunnel(request) {
-  if (request.headers.get('Upgrade') !== 'websocket') {
-    return new Response('Expected WebSocket', { status: 426 });
-  }
-
-  const pair = new WebSocketPair();
-  const [client, server] = Object.values(pair);
-  server.accept();
-
-  let targetWriter = null;
-  let opening = false;
-  let idleTimer = null;
-  let transferred = 0;     // bytes moved in both directions
-  let pendingBytes = 0;    // client data accepted but not yet written to the target
-
-  const clearIdle = () => {
-    if (idleTimer !== null) {
-      clearTimeout(idleTimer);
-      idleTimer = null;
-    }
-  };
-
-  const closeTarget = () => {
-    clearIdle();
-    if (targetWriter) {
-      try { targetWriter.close(); } catch (e) { /* already gone */ }
-      targetWriter = null;
-    }
-  };
-
-  const failAndClose = (message, code) => {
-    try { server.send(JSON.stringify({ status: 'error', msg: message })); } catch (e) { /* closed */ }
-    try { server.close(code, message); } catch (e) { /* closed */ }
-    closeTarget();
-  };
-
-  // Any traffic in either direction restarts the idle clock.
-  const touch = () => {
-    clearIdle();
-    idleTimer = setTimeout(() => failAndClose('idle timeout', 1001), TUNNEL_IDLE_MS);
-  };
-  const countBytes = (size) => {
-    transferred += size;
-    if (transferred > TUNNEL_MAX_BYTES) {
-      failAndClose('byte limit reached', 1008);
-      return false;
-    }
-    return true;
-  };
-  touch();
-
-  server.addEventListener('message', async (event) => {
-    touch();
-    try {
-      if (!targetWriter) {
-        if (opening) return; // ignore anything sent before the target is up
-        opening = true;
-
-        const command = JSON.parse(event.data);
-
-        if (command.cmd !== 'connect' || !isValidHostname(command.host)) {
-          opening = false;
-          failAndClose('invalid host', 1008);
-          return;
-        }
-
-        const port = Number(command.port);
-        if (!ALLOWED_PORTS.has(port)) {
-          opening = false;
-          failAndClose('port not allowed', 1008);
-          return;
-        }
-
-        // Connect by resolved address so the reachability check above is the
-        // one that actually applies to the socket we open.
-        const resolved = await resolveHost(command.host);
-        const address = resolved.a[0] || resolved.aaaa[0];
-        if (!address) {
-          opening = false;
-          failAndClose('unresolvable host', 1008);
-          return;
-        }
-
-        const targetSocket = connect({ hostname: address, port: port });
-        targetWriter = targetSocket.writable.getWriter();
-        opening = false;
-
-        const reader = targetSocket.readable.getReader();
-        (async () => {
-          try {
-            for (;;) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (server.readyState !== 1) break;
-              touch();
-              if (!countBytes(value.byteLength)) break;
-              server.send(value);
-            }
-          } catch (e) {
-            try { server.send(JSON.stringify({ status: 'error', msg: 'target read failed' })); }
-            catch (ignored) { /* closed */ }
-          } finally {
-            try { server.close(1000, 'target closed'); } catch (e) { /* closed */ }
-          }
-        })();
-
-        server.send(JSON.stringify({ status: 'connected' }));
-        return;
-      }
-
-      const data = typeof event.data === 'string'
-        ? new TextEncoder().encode(event.data)
-        : event.data;
-      const size = data.byteLength;
-      if (!countBytes(size)) return;
-      // The WebSocket cannot be paused, so bound what queues up behind a slow target.
-      if (pendingBytes + size > TUNNEL_MAX_PENDING_BYTES) {
-        failAndClose('target too slow', 1013);
-        return;
-      }
-      pendingBytes += size;
-      try {
-        await targetWriter.write(data);
-      } finally {
-        pendingBytes -= size;
-      }
-    } catch (e) {
-      opening = false;
-      failAndClose('relay error', 1011);
-    }
-  });
-
-  server.addEventListener('close', closeTarget);
-  server.addEventListener('error', closeTarget);
-
-  return new Response(null, { status: 101, webSocket: client });
-}
-
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -467,7 +313,7 @@ export default {
       });
     }
 
-    if (path !== '/resolve' && path !== '/dns-query' && path !== '/tunnel') {
+    if (path !== '/resolve' && path !== '/dns-query') {
       return new Response('Not Found', { status: 404 });
     }
 
@@ -496,7 +342,6 @@ export default {
     }
 
     if (path === '/resolve') return handleResolve(url);
-    if (path === '/dns-query') return handleDnsQuery(request);
-    return handleTunnel(request);
+    return handleDnsQuery(request);
   },
 };

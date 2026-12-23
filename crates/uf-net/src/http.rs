@@ -121,7 +121,16 @@ impl HttpClient {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("Unfence/1.0")
-            .pool_idle_timeout(Duration::from_secs(60));
+            // A host that never answers must not use up the time of a long download.
+            .connect_timeout(Duration::from_secs(10))
+            // Long enough that a lookup after a short pause finds a warm
+            // connection.
+            .pool_idle_timeout(Duration::from_secs(300))
+            // All queries to a host share one HTTP/2 connection, and a timed
+            // out request does not close it: the ping finds a dead one (a
+            // roamed network) within seconds instead of failing every query.
+            .http2_keep_alive_interval(Duration::from_secs(2))
+            .http2_keep_alive_timeout(Duration::from_secs(2));
         if let Some((host, addresses)) = &key {
             builder = builder.resolve_to_addrs(host, addresses);
         }
@@ -265,5 +274,37 @@ mod tests {
         let response = client.perform(request).await;
         assert!(response.ok(), "status {}", response.status);
         assert!(String::from_utf8_lossy(&response.body).contains("\"Answer\""));
+    }
+
+    /// What a page load costs: 20 names, A and AAAA, on a cold then a warm
+    /// client. Run with `-- --ignored --nocapture live_burst`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs Internet access"]
+    async fn live_burst_latency() {
+        let client = std::sync::Arc::new(HttpClient::default());
+        for round in ["cold", "warm", "warm"] {
+            let started = std::time::Instant::now();
+            let tasks: Vec<_> = (0..40)
+                .map(|i| {
+                    let client = client.clone();
+                    let kind = if i % 2 == 0 { "A" } else { "AAAA" };
+                    let path = format!("/dns-query?name=www{}.example.com&type={kind}", i / 2);
+                    tokio::spawn(async move {
+                        let request =
+                            Request::get("1.1.1.1", path).header("Accept", "application/dns-json");
+                        let ok = client.perform(request).await.ok();
+                        (ok, started.elapsed().as_millis())
+                    })
+                })
+                .collect();
+            let mut times = Vec::new();
+            for task in tasks {
+                let (ok, elapsed) = task.await.unwrap();
+                assert!(ok);
+                times.push(elapsed);
+            }
+            times.sort_unstable();
+            println!("{round}: median {} ms, slowest {} ms", times[20], times[39]);
+        }
     }
 }

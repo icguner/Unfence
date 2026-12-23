@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use tokio::sync::Notify;
 use uf_core::config::DNS_PROVIDERS;
 use uf_core::recovery::WorkerHealth;
 use uf_net::http::{Fetch, Request, Response, host_from_url};
 use uf_net::is_ip_literal;
 use uf_proto::dns::{self, Query};
-use tokio::sync::Notify;
 
 /// Very short TTLs would re-query on every connection; very long ones would pin
 /// an address that has since moved.
@@ -39,6 +39,9 @@ const DIRECT_TIMEOUT: Duration = Duration::from_millis(2000);
 const WORKER: usize = DNS_PROVIDERS.len();
 /// A failed upstream is skipped this long so later queries do not pay its timeout.
 const UPSTREAM_COOLDOWN_MS: u64 = 60 * 1000;
+/// An upstream that answered this recently is up: a name that timed out was
+/// slow at its own servers.
+const UPSTREAM_PROVEN_MS: u64 = 5 * 1000;
 const NEVER_EXPIRES: u64 = u64::MAX;
 
 /// Monotonic milliseconds; injectable for tests.
@@ -125,11 +128,14 @@ pub struct Resolver {
     preferred: usize,
     /// Per upstream index: clock time until which it is skipped.
     cooldown_until: [AtomicU64; WORKER + 1],
+    /// Per upstream index: clock time of its last answer.
+    answered_ms: [AtomicU64; WORKER + 1],
 }
 
-/// Transport error, timeout or 5xx: the upstream is down, not the name.
+/// The upstream did not answer as one, whatever the name: transport error,
+/// timeout, 5xx, or a refusal or redirect a network's web filter put in place.
 fn is_failure(status: i32) -> bool {
-    !(0..500).contains(&status)
+    !matches!(status, 200..=299 | 400 | 429)
 }
 
 fn upstream_name(index: usize) -> &'static str {
@@ -244,6 +250,7 @@ impl Resolver {
             bootstrap_busy: AtomicBool::new(false),
             preferred: if preferred < WORKER { preferred } else { 0 },
             cooldown_until: Default::default(),
+            answered_ms: Default::default(),
         };
         if resolver.worker_host.is_empty() {
             if !worker_url.is_empty() {
@@ -302,6 +309,25 @@ impl Resolver {
         !self.worker_host.is_empty() && lowercase(host) == lowercase(&self.worker_host)
     }
 
+    /// What a lookup that was just answered found; empty once it expired.
+    pub fn cached_addresses(&self, host: &str) -> Vec<uf_flow::PeerAddr> {
+        let now = self.now_ms();
+        let state = self.lock();
+        let Some(entry) = state.cache.get(&lowercase(host)) else {
+            return Vec::new();
+        };
+        if entry.expires_ms <= now {
+            return Vec::new();
+        }
+        let found = &entry.result;
+        found
+            .v4
+            .iter()
+            .chain(&found.v6)
+            .filter_map(|ip| uf_flow::PeerAddr::parse(ip))
+            .collect()
+    }
+
     pub fn worker_unavailable(&self) -> bool {
         self.health.unavailable()
     }
@@ -320,7 +346,7 @@ impl Resolver {
         self.lock().wire_cache.len()
     }
 
-    /// The pinned Worker addresses (for the tunnel and HTTPS connect override).
+    /// The pinned Worker addresses (HTTPS connects to these directly).
     pub fn worker_addresses(&self) -> Vec<IpAddr> {
         let host = lowercase(&self.worker_host);
         if is_ip_literal(&host) {
@@ -384,7 +410,9 @@ impl Resolver {
             {
                 Ok(body)
             }
-            _ => Err(response.status),
+            Ok(_) => Err(response.status),
+            // A web page in place of the answer.
+            Err(_) => Err(-1),
         }
     }
 
@@ -561,25 +589,52 @@ impl Resolver {
     }
 
     /// `upstream_chain` without those cooling down (all of them when every
-    /// one is).
+    /// one is). When a cool-down ends, one lookup re-tests the upstream while
+    /// the others keep skipping it: if it is still down, only that one waits
+    /// out the timeout, and it asks those known to work before the untested.
     fn upstream_order(&self, with_worker: bool) -> Vec<usize> {
         let chain = self.upstream_chain(with_worker);
         let now = self.now();
-        let ready: Vec<usize> = chain
-            .iter()
-            .copied()
-            .filter(|&i| self.cooldown_until[i].load(Ordering::Relaxed) <= now)
-            .collect();
+        let mut ready = Vec::with_capacity(chain.len());
+        let mut untested = Vec::new();
+        for &index in &chain {
+            let cooldown = &self.cooldown_until[index];
+            let until = cooldown.load(Ordering::Relaxed);
+            let cooling = until > now;
+            let taken = || {
+                let next = now + UPSTREAM_COOLDOWN_MS;
+                cooldown
+                    .compare_exchange(until, next, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+            };
+            // Only the upstream asked first is claimed: a later one may never
+            // be asked, and would sit out another cool-down untested.
+            if cooling || (until != 0 && ready.is_empty() && taken()) {
+                continue;
+            }
+            if until != 0 && !ready.is_empty() {
+                untested.push(index);
+            } else {
+                ready.push(index);
+            }
+        }
+        ready.extend(untested);
         if ready.is_empty() { chain } else { ready }
     }
 
-    /// An answer ends an upstream's cool-down; a failure starts or extends it.
-    fn note(&self, index: usize, failed: bool) {
+    /// An answer ends an upstream's cool-down; a failure starts or extends it,
+    /// unless it answered a moment ago. Returns whether the upstream is down.
+    fn note(&self, index: usize, failed: bool) -> bool {
+        let now = self.now();
         if !failed {
             self.cooldown_until[index].store(0, Ordering::Relaxed);
-            return;
+            self.answered_ms[index].store(now, Ordering::Relaxed);
+            return false;
         }
-        let now = self.now();
+        let answered = self.answered_ms[index].load(Ordering::Relaxed);
+        if answered != 0 && now < answered + UPSTREAM_PROVEN_MS {
+            return false;
+        }
         if self.cooldown_until[index].swap(now + UPSTREAM_COOLDOWN_MS, Ordering::Relaxed) <= now {
             tracing::warn!(
                 "DNS: {} yanit vermiyor; {} sn atlanacak",
@@ -587,6 +642,7 @@ impl Resolver {
                 UPSTREAM_COOLDOWN_MS / 1000
             );
         }
+        true
     }
 
     /// The Worker's refusals: 429 starts the back-off (alive, not a failure),
@@ -643,10 +699,7 @@ impl Resolver {
                     self.note(index, false);
                     return Ok(result);
                 }
-                Err(true) => {
-                    self.note(index, true);
-                    failed = true;
-                }
+                Err(true) => failed |= self.note(index, true),
                 Err(false) => {}
             }
         }
@@ -884,10 +937,7 @@ impl Resolver {
                     reply = Some(answer);
                     break;
                 }
-                Err(true) => {
-                    self.note(index, true);
-                    failed = true;
-                }
+                Err(true) => failed |= self.note(index, true),
                 Err(false) => {}
             }
         }
@@ -965,7 +1015,7 @@ impl Resolver {
                 upstream_name(index),
                 response.status
             );
-            return Err(is_failure(response.status));
+            return Err(response.ok() || is_failure(response.status));
         }
         let answer = response.body;
         // The relay must answer *this* question; never pass anything else on.
@@ -986,10 +1036,10 @@ impl Resolver {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::AtomicI32;
     use uf_core::config::dns_provider_index;
     use uf_net::http::FetchFuture;
     use uf_proto::testing::dns_query;
-    use std::sync::atomic::AtomicI32;
 
     pub type Handler = Box<dyn Fn(&Request) -> Response + Send + Sync>;
 
@@ -1502,10 +1552,98 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn only_one_lookup_retests_an_upstream_after_its_cool_down() {
+        let worker = FakeWorker::new();
+        let answer = |r: &Request| {
+            if r.host == "8.8.8.8" {
+                doh(r, "198.51.100.2")
+            } else {
+                status(-1, 0)
+            }
+        };
+        FakeWorker::set(&worker.direct, answer);
+        let resolver = resolver(&worker);
+        let cloudflare_calls = || {
+            let seen = worker.seen.lock().unwrap();
+            seen.iter().filter(|r| r.host == "1.1.1.1").count()
+        };
+        resolver.resolve("one.example", 0).await;
+        assert_eq!(cloudflare_calls(), 2); // A and AAAA
+        worker.advance(UPSTREAM_COOLDOWN_MS + 1);
+        *worker.delay.lock().unwrap() = Duration::from_millis(20);
+        let (a, b, c) = tokio::join!(
+            resolver.resolve("two.example", 0),
+            resolver.resolve("three.example", 0),
+            resolver.resolve("four.example", 0),
+        );
+        assert!([a, b, c].iter().all(|r| r.v4 == ["198.51.100.2"]));
+        assert_eq!(cloudflare_calls(), 4);
+        // Back up: the next re-test restores it for everyone.
+        FakeWorker::set(&worker.direct, |r| doh(r, "198.51.100.1"));
+        worker.advance(UPSTREAM_COOLDOWN_MS + 1);
+        for name in ["five.example", "six.example"] {
+            assert_eq!(resolver.resolve(name, 0).await.v4, ["198.51.100.1"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn upstreams_known_to_work_come_before_untested_ones() {
+        let worker = FakeWorker::new(); // public resolvers down, Worker up
+        let resolver = resolver(&worker);
+        resolver.resolve("one.example", 0).await;
+        assert_eq!(worker.direct_calls.load(Ordering::SeqCst), 8);
+        worker.advance(UPSTREAM_COOLDOWN_MS + 1);
+        // One of them is tested again, then the Worker answers.
+        assert_eq!(resolver.resolve("two.example", 0).await.v4, ["203.0.113.5"]);
+        assert_eq!(worker.direct_calls.load(Ordering::SeqCst), 10);
+    }
+
+    #[tokio::test]
+    async fn a_slow_name_does_not_condemn_an_upstream_that_just_answered() {
+        let worker = FakeWorker::new();
+        FakeWorker::set(&worker.resolve, |_| status(-1, 0));
+        FakeWorker::set(&worker.direct, |r| {
+            if r.path.contains("slow.example") {
+                status(-1, 0)
+            } else {
+                doh(r, "198.51.100.1")
+            }
+        });
+        let resolver = resolver(&worker);
+        resolver.resolve("fast.example", 0).await;
+        let _ = resolver.resolve("slow.example", 0).await;
+        worker.seen.lock().unwrap().clear();
+        assert_eq!(
+            resolver.resolve("next.example", 0).await.v4,
+            ["198.51.100.1"]
+        );
+        assert_eq!(worker.seen.lock().unwrap()[0].host, "1.1.1.1");
+    }
+
+    #[tokio::test]
+    async fn a_web_filter_in_front_of_every_provider_counts_as_an_outage() {
+        for blocked in [
+            status(403, 0),
+            status(302, 0),
+            ok("<html>Engellendi</html>"),
+        ] {
+            let worker = FakeWorker::new();
+            FakeWorker::set(&worker.direct, move |_| blocked.clone());
+            FakeWorker::set(&worker.resolve, |_| status(-1, 0));
+            let resolver = resolver(&worker);
+            for i in 0..8 {
+                resolver.resolve(&format!("n{i}.example"), 0).await;
+                worker.advance(5_000);
+            }
+            assert!(resolver.worker_unavailable());
+        }
+    }
+
+    #[tokio::test]
     async fn asks_the_chosen_provider_first_and_falls_back_in_table_order() {
         let worker = FakeWorker::new();
         FakeWorker::set(&worker.direct, |r| {
-            if r.host == "94.140.14.14" {
+            if r.host == "94.140.14.140" {
                 status(-1, 0)
             } else {
                 doh(r, "198.51.100.5")
@@ -1536,7 +1674,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             hosts,
-            ["94.140.14.14", "94.140.14.14", "1.1.1.1", "1.1.1.1"]
+            ["94.140.14.140", "94.140.14.140", "1.1.1.1", "1.1.1.1"]
         );
         assert_eq!(worker.calls(), (0, 0));
     }
@@ -1549,7 +1687,7 @@ pub(crate) mod tests {
             resolver.resolve("last.example", 0).await.v4,
             ["203.0.113.5"]
         );
-        worker.advance(UPSTREAM_COOLDOWN_MS + 1);
+        let resolver = self::resolver(&worker); // no upstream tried yet
         assert!(
             !resolver
                 .query_wire(&dns_query("last.example", 16).build(), 0)

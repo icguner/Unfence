@@ -108,6 +108,17 @@ impl Rules {
     }
 
     pub fn allows_image(&self, image_path: &str) -> bool {
+        self.allows(image_path, false)
+    }
+
+    /// Windows looks names up for every program in one service of its own, so
+    /// such a query cannot be told to come from an included program: only an
+    /// exclude rule keeps it out.
+    pub fn allows_dns_client(&self, image_path: &str) -> bool {
+        self.allows(image_path, true)
+    }
+
+    fn allows(&self, image_path: &str, any_include: bool) -> bool {
         if self.include_list_invalid() {
             return false;
         }
@@ -119,7 +130,7 @@ impl Rules {
         if matches_any(&self.excludes, &full_path, basename) {
             return false;
         }
-        self.includes.is_empty() || matches_any(&self.includes, &full_path, basename)
+        any_include || self.includes.is_empty() || matches_any(&self.includes, &full_path, basename)
     }
 
     pub fn include_count(&self) -> usize {

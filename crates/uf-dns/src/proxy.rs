@@ -7,16 +7,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use uf_flow::{DatagramRegistry, PeerAddr};
-use uf_proto::dns::{self, Query};
 use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, watch};
+use uf_core::clock::now_ms;
+use uf_flow::{DatagramRegistry, PeerAddr};
+use uf_proto::dns::{self, Query};
 
-use crate::Resolver;
+use crate::{DnsResult, Resolver};
 
-/// Each query can sit in a slow DoH call, so a few slow ones must not starve
-/// the rest; still bounded.
-const WORKERS: usize = 8;
+/// Queries answered at once. They share one HTTP/2 connection, so waiting
+/// costs little; a page load asks for dozens of names together, and a few slow
+/// ones must not hold back the rest (cached and blocked names included).
+const WORKERS: usize = 64;
 const MAX_QUEUED_QUERIES: usize = 1024;
 const MAX_DNS_DATAGRAM: usize = 4096;
 /// The OS resolver retries within ~1-2 s and gives up in a few more; an answer
@@ -50,19 +52,21 @@ pub async fn build_reply(resolver: &Resolver, data: &[u8], deadline_ms: u64) -> 
         return dns::build_blocked(&query);
     }
 
+    // A tracker hidden behind a first-party alias (CNAME cloaking) is given
+    // away by the names the answer was reached through. Allow-listing the
+    // site itself lets it through.
+    let list = uf_adblock::global();
+    let cloaked = |resolved: &DnsResult| {
+        !bootstrap
+            && !list.allows(&query.name)
+            && resolved.cnames.iter().any(|name| list.blocks(name))
+    };
     let mut response = Vec::new();
     if query.qtype == dns::TYPE_A || query.qtype == dns::TYPE_AAAA {
         // /resolve returns both families at once and warms the cache the relay
         // uses, restoring Happy Eyeballs without a second lookup per connection.
         let resolved = resolver.resolve(&query.name, deadline_ms).await;
-        // A tracker hidden behind a first-party alias (CNAME cloaking) is given
-        // away by the names the answer was reached through. Allow-listing the
-        // site itself lets it through.
-        let list = uf_adblock::global();
-        if !bootstrap
-            && !list.allows(&query.name)
-            && resolved.cnames.iter().any(|name| list.blocks(name))
-        {
+        if cloaked(&resolved) {
             uf_adblock::record_blocked(&query.name);
             return dns::build_blocked(&query);
         }
@@ -90,12 +94,24 @@ pub async fn build_reply(resolver: &Resolver, data: &[u8], deadline_ms: u64) -> 
             response = dns::build_response(&query, &[] as &[&str], ttl, false, resolved.rcode);
         }
     } else {
-        response = resolver.query_wire(data, deadline_ms).await;
+        let service = query.qtype == dns::TYPE_HTTPS || query.qtype == dns::TYPE_SVCB;
+        if service && !list.is_empty() {
+            // Browsers ask A, AAAA and HTTPS together, so this lookup is
+            // nearly always shared with theirs.
+            let (resolved, answer) = tokio::join!(
+                resolver.resolve(&query.name, deadline_ms),
+                resolver.query_wire(data, deadline_ms)
+            );
+            if cloaked(&resolved) {
+                return dns::build_blocked(&query);
+            }
+            response = answer;
+        } else {
+            response = resolver.query_wire(data, deadline_ms).await;
+        }
         // ECH would hide the SNI from the filter and the DPI bypass; without the
         // key the browser sends a normal ClientHello.
-        if (query.qtype == dns::TYPE_HTTPS || query.qtype == dns::TYPE_SVCB)
-            && dns::strip_ech(&mut response)
-        {
+        if service && dns::strip_ech(&mut response) {
             tracing::debug!("DNS relay: {} icin ECH anahtari kaldirildi", query.name);
         }
     }
@@ -107,9 +123,13 @@ pub async fn build_reply(resolver: &Resolver, data: &[u8], deadline_ms: u64) -> 
     response
 }
 
+/// Told the name and addresses of every answered lookup.
+pub type OnResolved = Box<dyn Fn(&str, &[PeerAddr]) + Send + Sync>;
+
 pub struct DnsProxy {
     resolver: Arc<Resolver>,
     datagrams: Arc<DatagramRegistry>,
+    on_resolved: OnResolved,
     running: AtomicBool,
     queued: AtomicUsize,
 }
@@ -118,11 +138,39 @@ fn peer(address: SocketAddr) -> PeerAddr {
     PeerAddr::from(address.ip()).to_ip().into() // v4-mapped peers compare as v4
 }
 
+/// Without this the bind succeeds although another program holds the port on
+/// 0.0.0.0, and that program silently gets the reflected IPv4 queries.
+fn set_exclusive(socket: &socket2::Socket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, setsockopt,
+    };
+    // SAFETY: the socket is open for the whole call.
+    let result = unsafe {
+        setsockopt(
+            SOCKET(socket.as_raw_socket() as usize),
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            Some(&1i32.to_ne_bytes()),
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 impl DnsProxy {
-    pub fn new(resolver: Arc<Resolver>, datagrams: Arc<DatagramRegistry>) -> Arc<Self> {
+    pub fn new(
+        resolver: Arc<Resolver>,
+        datagrams: Arc<DatagramRegistry>,
+        on_resolved: OnResolved,
+    ) -> Arc<Self> {
         Arc::new(Self {
             resolver,
             datagrams,
+            on_resolved,
             running: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
         })
@@ -135,10 +183,9 @@ impl DnsProxy {
     /// Binds `[::]:port` dual-stack. Call before packet interception starts.
     pub fn bind(port: u16) -> std::io::Result<UdpSocket> {
         use socket2::{Domain, Protocol, Socket, Type};
-        // shortcut: no SO_EXCLUSIVEADDRUSE (the engine probes for a free port
-        // first); add it through raw setsockopt if port hijacking is reported.
         let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_only_v6(false)?;
+        set_exclusive(&socket)?;
         socket
             .bind(&SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0)).into())?;
         socket.set_nonblocking(true)?;
@@ -209,6 +256,11 @@ impl DnsProxy {
                 if reply.is_empty() {
                     return;
                 }
+                // Before the reply leaves: the connection follows at once.
+                let addresses = proxy.resolver.cached_addresses(&query.name);
+                if !addresses.is_empty() {
+                    (proxy.on_resolved)(&query.name, &addresses);
+                }
                 if let Err(error) = socket.send_to(&reply, from).await {
                     tracing::warn!("DNS relay cevap gonderme hatasi: {error}");
                 }
@@ -216,12 +268,6 @@ impl DnsProxy {
         }
         self.running.store(false, Ordering::SeqCst);
     }
-}
-
-fn now_ms() -> u64 {
-    use std::sync::OnceLock;
-    static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    1 + ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 #[cfg(test)]
@@ -237,6 +283,10 @@ mod tests {
     fn rcode(reply: &[u8]) -> u16 {
         read16(reply, 2) & 0x000F
     }
+
+    /// The block list is process-wide: tests that fill it, or count lookups
+    /// that depend on it being empty, take turns.
+    static LIST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// A TXT answer with `payload` bytes of RDATA, to exceed UDP size limits.
     fn big_txt_answer(request: &uf_net::Request, payload: usize) -> uf_net::Response {
@@ -255,6 +305,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tracker_behind_a_first_party_alias_is_sinkholed_unless_the_site_is_allowed() {
+        let _turn = LIST.lock().await;
         let worker = FakeWorker::new();
         FakeWorker::set(&worker.resolve, |_| {
             ok(
@@ -266,6 +317,13 @@ mod tests {
         let cloaked = build_reply(
             &resolver,
             &dns_query("metrics.shop-test.example", dns::TYPE_A).build(),
+            0,
+        )
+        .await;
+        // The HTTPS record carries addresses too, so it is refused as well.
+        let service = build_reply(
+            &resolver,
+            &dns_query("metrics.shop-test.example", dns::TYPE_HTTPS).build(),
             0,
         )
         .await;
@@ -283,6 +341,18 @@ mod tests {
         assert_eq!(read16(&cloaked, 6), 1);
         assert_eq!(&cloaked[cloaked.len() - 4..], &[0, 0, 0, 0]);
         assert_eq!(&allowed[allowed.len() - 4..], &[203, 0, 113, 5]);
+        assert_eq!((rcode(&service), read16(&service, 6)), (0, 0));
+        assert_eq!(worker.calls().1, 1); // asked, but its answer was not used
+    }
+
+    #[tokio::test]
+    async fn a_port_another_program_holds_on_ipv4_is_not_shared() {
+        let other = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = other.local_addr().unwrap().port();
+        assert!(DnsProxy::bind(port).is_err());
+        let ours = DnsProxy::bind(0).unwrap();
+        let port = ours.local_addr().unwrap().port();
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_err());
     }
 
     #[tokio::test]
@@ -375,6 +445,7 @@ mod tests {
 
     #[tokio::test]
     async fn uses_the_wire_relay_for_old_workers_and_other_types() {
+        let _turn = LIST.lock().await;
         let worker = FakeWorker::new();
         FakeWorker::set(&worker.resolve, |_| status(404, 0));
         FakeWorker::set(&worker.wire, |r| {
@@ -509,11 +580,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_burst_of_names_is_looked_up_together() {
+        let worker = FakeWorker::new();
+        FakeWorker::set(&worker.direct, |r| {
+            crate::resolver::tests::doh(r, "198.51.100.1")
+        });
+        *worker.delay.lock().unwrap() = Duration::from_millis(500);
+        let datagrams = Arc::new(DatagramRegistry::default());
+        let resolved = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = resolved.clone();
+        let proxy = DnsProxy::new(
+            Arc::new(resolver(&worker)),
+            datagrams.clone(),
+            Box::new(move |name, addresses| {
+                seen.lock()
+                    .unwrap()
+                    .push((name.to_owned(), addresses.to_vec()));
+            }),
+        );
+        let socket = DnsProxy::bind(0).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let (stop, shutdown) = watch::channel(false);
+        let server = tokio::spawn(proxy.run(socket, shutdown));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_port = client.local_addr().unwrap().port();
+
+        const NAMES: u16 = 32;
+        let started = Instant::now();
+        for id in 0..NAMES {
+            datagrams.observe(PeerAddr::parse("127.0.0.1").unwrap(), client_port, now_ms());
+            let name = format!("n{id}.example");
+            let query = dns_query(&name, dns::TYPE_A).build();
+            client.send_to(&query, ("127.0.0.1", port)).await.unwrap();
+        }
+        let mut reply = [0u8; 512];
+        for _ in 0..NAMES {
+            tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // One upstream round trip, not one per handful of names.
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        // Everyone waiting for a name hears of it before its reply arrives.
+        let resolved = std::mem::take(&mut *resolved.lock().unwrap());
+        assert_eq!(resolved.len(), usize::from(NAMES));
+        assert!(
+            resolved
+                .iter()
+                .all(|(name, addresses)| name.ends_with(".example") && !addresses.is_empty())
+        );
+        stop.send(true).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn serves_only_announced_datagrams_over_udp() {
         let worker = FakeWorker::new();
         let resolver = Arc::new(resolver(&worker));
         let datagrams = Arc::new(DatagramRegistry::default());
-        let proxy = DnsProxy::new(resolver, datagrams.clone());
+        let proxy = DnsProxy::new(resolver, datagrams.clone(), Box::new(|_, _| {}));
         let socket = DnsProxy::bind(0).unwrap();
         let port = socket.local_addr().unwrap().port();
         let (stop, shutdown) = watch::channel(false);

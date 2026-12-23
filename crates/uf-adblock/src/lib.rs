@@ -99,6 +99,8 @@ fn valid_hostname(name: &str) -> bool {
 
 /// Accepts plain domains, hosts lines (`0.0.0.0 domain`) and `||domain^` rules.
 /// `#` and `!` lines are comments; anything that is not a hostname is skipped.
+/// shortcut: rules with a wildcard or a regular expression are skipped (about
+/// 0.2% of AdGuard's filter); a hash set cannot hold them.
 pub fn parse_domains(text: &str) -> DomainSet {
     let mut result = DomainSet::new();
     for_each_domain(text, |name| {
@@ -119,7 +121,12 @@ pub fn for_each_domain(text: &str, mut each: impl FnMut(&str)) {
             line = line[..hash].trim();
         }
         if let Some(rule) = line.strip_prefix("||") {
-            line = rule.split('^').next().unwrap_or(rule);
+            // Any other modifier changes what the rule means: `$badfilter`
+            // even withdraws it.
+            line = match rule.split_once('^') {
+                Some((name, "" | "|" | "$important")) => name,
+                _ => continue,
+            };
         } else if let Some(space) = line.rfind([' ', '\t']) {
             line = &line[space + 1..]; // hosts format: address, then name
         }
@@ -129,6 +136,18 @@ pub fn for_each_domain(text: &str, mut each: impl FnMut(&str)) {
             each(&name);
         }
     }
+}
+
+/// The names an AdGuard filter exempts (`@@||domain^`), whatever list they are on.
+pub fn exceptions(text: &str) -> DomainSet {
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("@@|"))
+        .filter_map(|rule| {
+            let (name, end) = rule.trim_start_matches('|').split_once('^')?;
+            matches!(end, "" | "|").then(|| lower_host(name))
+        })
+        .filter(|name| valid_hostname(name))
+        .collect()
 }
 
 #[derive(Default)]
@@ -270,9 +289,21 @@ pub fn top_blocked(limit: usize) -> Vec<(String, u32)> {
     all
 }
 
-/// HaGeZi list names accepted in config (`ad_block_lists`) and their path in the
-/// dns-blocklists repository.
-pub fn list_path(name: &str) -> Option<String> {
+/// AdGuard's own DNS filter: what `pro` and `pro.plus` are completed with.
+pub const ADGUARD: &str = "adguard";
+
+/// List names accepted in config (`ad_block_lists`) and where each can be
+/// downloaded, as (host, path), the preferred source first.
+pub fn list_sources(name: &str) -> Option<Vec<(&'static str, String)>> {
+    if name == ADGUARD {
+        return Some(vec![
+            (
+                "adguardteam.github.io",
+                "/AdGuardSDNSFilter/Filters/filter.txt".into(),
+            ),
+            ("filters.adtidy.org", "/dns/filter_1.txt".into()),
+        ]);
+    }
     let file = match name {
         "light" => "light-onlydomains.txt", // fewest false positives
         "multi" => "multi-onlydomains.txt", // "normal"
@@ -287,7 +318,20 @@ pub fn list_path(name: &str) -> Option<String> {
         "nsfw" => "nsfw-onlydomains.txt",
         _ => return None,
     };
-    Some(format!("/hagezi/dns-blocklists/main/wildcard/{file}"))
+    Some(vec![
+        (
+            "raw.githubusercontent.com",
+            format!("/hagezi/dns-blocklists/main/wildcard/{file}"),
+        ),
+        (
+            "cdn.jsdelivr.net",
+            format!("/gh/hagezi/dns-blocklists@latest/wildcard/{file}"),
+        ),
+        (
+            "gitlab.com",
+            format!("/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/{file}"),
+        ),
+    ])
 }
 
 #[cfg(test)]
@@ -301,6 +345,10 @@ mod tests {
              ads.example.com\r\n\
              0.0.0.0 Tracker.Example.NET\n\
              ||adserver.test^\n\
+             ||important.test^$important\n\
+             ||withdrawn.test^$badfilter\n\
+             ||wild*.test^\n\
+             @@||exempt.test^\n\
              *.wild.example.org\n\
              ! comment\n   \n\
              1.2.3.4\n\
@@ -311,13 +359,25 @@ mod tests {
             "ads.example.com",
             "tracker.example.net",
             "adserver.test",
+            "important.test",
             "wild.example.org",
             "trailing.example.com",
         ] {
             assert!(parsed.contains(name), "{name}");
         }
-        assert!(!parsed.contains("1.2.3.4"));
-        assert!(!parsed.contains("0.0.0.0"));
+        assert_eq!(parsed.len(), 7, "{parsed:?}"); // and name.com
+    }
+
+    #[test]
+    fn reads_the_exceptions_of_an_adguard_filter() {
+        let found = exceptions(
+            "||ads.test^\n@@||Good.test^\n@@|exact.test^|\n@@||cdn*.test^\n\
+             @@||scoped.test^$client=x\n@@/regex/\n",
+        );
+        assert_eq!(
+            found,
+            DomainSet::from(["good.test".into(), "exact.test".into()])
+        );
     }
 
     #[test]
@@ -386,9 +446,13 @@ mod tests {
 
     #[test]
     fn list_names() {
-        assert!(list_path("pro").is_some());
-        assert!(list_path("tif").is_some());
-        assert!(list_path("nope").is_none());
-        assert!(list_path("pro").unwrap().ends_with("pro-onlydomains.txt"));
+        for name in ["pro", "tif", ADGUARD] {
+            // A second source: one unreachable host must not stop updates.
+            assert!(list_sources(name).unwrap().len() > 1, "{name}");
+        }
+        assert!(list_sources("nope").is_none());
+        for (_, path) in list_sources("pro").unwrap() {
+            assert!(path.ends_with("/pro-onlydomains.txt"));
+        }
     }
 }

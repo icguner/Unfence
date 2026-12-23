@@ -83,7 +83,16 @@ pub struct RotatingFile {
 
 impl RotatingFile {
     pub fn open(path: PathBuf, max_bytes: u64, backups: usize) -> io::Result<Self> {
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT: the service must not follow a link
+            // a user left under this name.
+            options.custom_flags(0x0020_0000);
+        }
+        let file = options.open(&path)?;
         let size = file.metadata()?.len();
         Ok(Self {
             path,
@@ -107,14 +116,7 @@ impl RotatingFile {
                 fs::rename(&source, &target)?;
             }
         }
-        *state = (
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&self.path)?,
-            0,
-        );
+        *state = (File::create_new(&self.path)?, 0);
         Ok(())
     }
 
@@ -167,7 +169,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingFile {
     }
 }
 
-/// Deletes Unfence files in `dir` (other than `keep`) older than a week.
+/// Deletes logs in `dir` (other than `keep`) older than a week, also what
+/// SplitHello 2.0 left: its logs and its database of visited hosts.
 fn prune_old_logs(dir: &Path, keep: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -175,10 +178,10 @@ fn prune_old_logs(dir: &Path, keep: &Path) {
     let oldest_allowed = SystemTime::now() - PRUNE_AGE;
     for entry in entries.flatten() {
         let path = entry.path();
-        let is_ours = entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("unfence");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_ours = ["unfence", "splithello", "telemetry.db"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
         let old = entry
             .metadata()
             .ok()

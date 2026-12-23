@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
 use uf_core::config::{Config, DnsMode};
 use uf_divert::{Interceptor, Registries, Settings};
 use uf_flow::{DatagramRegistry, HopRegistry};
 use uf_net::http::HttpClient;
-use tokio::sync::watch;
 
 use crate::adblock_updater::{self, Route, UpdaterFiles};
 use crate::options::{Options, QuicMode};
@@ -24,10 +24,116 @@ pub const EXIT_WINDIVERT_OPEN_FAILED: i32 = 12;
 pub const EXIT_INVALID_PROCESS_RULES: i32 = 13;
 pub const EXIT_MONITOR_UNAVAILABLE: i32 = 15;
 pub const EXIT_CONFIG_UNREADABLE: i32 = 16;
+/// The driver may open on another try; 17 is taken by the service.
+pub const EXIT_WINDIVERT_UNAVAILABLE: i32 = 18;
 const HEALTH_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const PROBE_FIRST: Duration = Duration::from_secs(15);
-const PROBE_MAX: Duration = Duration::from_secs(300);
+const PROBE_MAX: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(50);
+/// Short: names of a VPN fail until its suffix is known.
+const NETWORK_REFRESH: Duration = Duration::from_secs(5);
+/// How long a stop waits for blocking work (a system DNS lookup can hang).
+const RUNTIME_STOP: Duration = Duration::from_secs(2);
 const HTTPS_PORT: u16 = 443;
+
+/// One of Windows' own command line tools, without a window or output.
+pub(crate) fn system_tool(name: &str, arguments: &[&str]) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let path = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32").join(name))
+        .unwrap_or_else(|| name.into());
+    let mut command = std::process::Command::new(path);
+    command
+        .args(arguments)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
+/// Lookups that went to the system resolver (before the engine started, or
+/// during an outage) may hold the ISP's block address for its whole TTL;
+/// emptying Windows' cache sends the next lookup through encrypted DNS.
+pub(crate) fn flush_system_dns_cache() {
+    std::thread::spawn(
+        || match system_tool("ipconfig.exe", &["/flushdns"]).status() {
+            Ok(status) if status.success() => tracing::info!("Windows DNS onbellegi temizlendi"),
+            other => tracing::warn!("Windows DNS onbellegi temizlenemedi: {other:?}"),
+        },
+    );
+}
+
+/// The rule Setup adds, for copies that were not installed by it: reflected
+/// queries arrive as inbound traffic for this program.
+fn allow_in_firewall() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let program = format!("program={}", exe.display());
+    let rule = ["advfirewall", "firewall"];
+    // Windows leaves a block rule behind when its own question is dismissed.
+    let _ = system_tool(
+        "netsh.exe",
+        &[&rule[..], &["delete", "rule", "name=all", &program]].concat(),
+    )
+    .status();
+    let added = system_tool(
+        "netsh.exe",
+        &[
+            &rule[..],
+            &["add", "rule", "name=Unfence", "dir=in", "action=allow"],
+            &[&program, "profile=any"],
+        ]
+        .concat(),
+    )
+    .status();
+    tracing::info!("Guvenlik duvari izni eklendi: {added:?}");
+}
+
+/// Tells from `DatagramRegistry::counts` that reflected queries stopped
+/// arriving.
+#[derive(Default)]
+struct Delivery {
+    last: (u64, u64),
+    stalls: u32,
+}
+
+impl Delivery {
+    /// Asked once a second. A burst may be on its way at one look, so it takes
+    /// three in a row.
+    fn stalled(&mut self, (reflected, arrived): (u64, u64)) -> bool {
+        if arrived != self.last.1 {
+            self.last = (reflected, arrived);
+            self.stalls = 0;
+        } else if reflected >= self.last.0 + 10 {
+            self.stalls += 1;
+        }
+        self.stalls >= 3
+    }
+}
+
+/// Returns when reflected queries do not reach the DNS proxy although the
+/// firewall was told to let them through.
+async fn dns_undeliverable(datagrams: &DatagramRegistry) {
+    let mut repaired = false;
+    let mut delivery = Delivery::default();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if !delivery.stalled(datagrams.counts()) {
+            continue;
+        }
+        if repaired {
+            return;
+        }
+        repaired = true;
+        tracing::warn!("DNS sorgulari guvenlik duvarina takiliyor; izin kurali yenileniyor");
+        let _ = tokio::task::spawn_blocking(allow_in_firewall).await;
+        delivery = Delivery {
+            last: datagrams.counts(),
+            stalls: 0,
+        };
+    }
+}
 
 pub fn run(options: &Options) -> i32 {
     let Some(dir) = crate::config_dir() else {
@@ -100,6 +206,7 @@ pub fn run(options: &Options) -> i32 {
         }
     };
     let code = runtime.block_on(serve(options, config, dir));
+    runtime.shutdown_timeout(RUNTIME_STOP);
     drop(monitor);
     tracing::info!("Unfence durduruldu");
     code
@@ -125,6 +232,47 @@ async fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     ready()
+}
+
+/// An outage of every encrypted upstream must not take name resolution down
+/// with it, and must not end protection for good either: queries go to the
+/// system's resolver until one answers a probe.
+async fn guard_dns(resolver: &uf_dns::Resolver, interceptor: &Interceptor) {
+    loop {
+        tokio::time::sleep(POLL).await;
+        // Asked once more: a few slow names in a row are not an outage.
+        if !resolver.worker_unavailable() || resolver.probe().await {
+            continue;
+        }
+        tracing::error!(
+            "Sifreli DNS sunuculari erisilemiyor; DNS sistem cozucusune birakildi, yanit verince geri alinacak"
+        );
+        interceptor.set_dns_bypass(true);
+        let mut wait = PROBE_FIRST;
+        loop {
+            tokio::time::sleep(wait).await;
+            if resolver.probe().await {
+                break;
+            }
+            wait = (wait * 2).min(PROBE_MAX);
+        }
+        tracing::info!("Sifreli DNS sunuculari yeniden erisilebilir; DNS korumasi geri acildi");
+        interceptor.set_dns_bypass(false);
+        flush_system_dns_cache();
+    }
+}
+
+/// The network can change while the engine runs (Wi-Fi roaming, VPN). Asked
+/// here, so the packet loop never waits for Windows' answer.
+async fn follow_network() {
+    loop {
+        let _ = tokio::task::spawn_blocking(|| {
+            uf_core::local_names::refresh();
+            uf_core::network_identity::refresh();
+        })
+        .await;
+        tokio::time::sleep(NETWORK_REFRESH).await;
+    }
 }
 
 async fn serve(options: &Options, mut config: Config, dir: PathBuf) -> i32 {
@@ -169,16 +317,28 @@ async fn serve(options: &Options, mut config: Config, dir: PathBuf) -> i32 {
         );
     }
 
-    // `--strategy` fixes one profile for every site and turns learning off.
-    let forced = if options.forced_strategy.is_empty() {
-        None
-    } else {
-        let Some(mode) = uf_proto::packet::mode_for_profile(&options.forced_strategy) else {
+    // `--strategy`, else the panel's manual mode, fixes one profile for every
+    // site and turns learning off. A bad config value must not stop the engine.
+    let strategy = if !options.forced_strategy.is_empty() {
+        if uf_proto::packet::mode_for_profile(&options.forced_strategy).is_none() {
             tracing::error!("Bilinmeyen paket profili: {}", options.forced_strategy);
             return 1;
-        };
-        Some(mode)
+        }
+        Some(options.forced_strategy.clone())
+    } else if config.dpi_strategy.is_empty() {
+        None
+    } else if uf_proto::packet::mode_for_profile(&config.dpi_strategy).is_none() {
+        tracing::warn!(
+            "Config: bilinmeyen dpi_strategy '{}'; otomatik ogrenme kullaniliyor",
+            config.dpi_strategy
+        );
+        None
+    } else {
+        Some(config.dpi_strategy.clone())
     };
+    let forced = strategy
+        .as_deref()
+        .and_then(uf_proto::packet::mode_for_profile);
     let learner = Arc::new(uf_strategy::Learner::new(
         dir.join(uf_core::paths::STRATEGY_FILE),
     ));
@@ -215,11 +375,10 @@ async fn serve(options: &Options, mut config: Config, dir: PathBuf) -> i32 {
     }
     tracing::info!(
         "Ag profili: {} | {}",
-        uf_core::network_identity::current_cached(),
-        if forced.is_some() {
-            format!("sabit profil: {}", options.forced_strategy)
-        } else {
-            format!("ogrenilen site: {}", learner.len())
+        uf_core::network_identity::last_known(),
+        match &strategy {
+            Some(name) => format!("sabit profil: {name}"),
+            None => format!("ogrenilen site: {}", learner.len()),
         }
     );
     if process_filter.enabled() {
@@ -228,6 +387,11 @@ async fn serve(options: &Options, mut config: Config, dir: PathBuf) -> i32 {
             process_filter.rules().include_count(),
             process_filter.rules().exclude_count()
         );
+    }
+
+    // The list outlives a reload of the service, which runs in one process.
+    if !config.ad_block {
+        uf_adblock::global().replace(uf_adblock::DomainSet::new());
     }
 
     let (stop, shutdown) = watch::channel(false);
@@ -245,7 +409,6 @@ async fn serve(options: &Options, mut config: Config, dir: PathBuf) -> i32 {
                 resolver: resolver.clone(),
                 connect_port: HTTPS_PORT,
             },
-            shutdown.clone(),
         ))
     });
     let running = Running { stop, updater };
@@ -260,7 +423,14 @@ async fn serve(options: &Options, mut config: Config, dir: PathBuf) -> i32 {
             return running.finish(EXIT_DNS_PORT_IN_USE).await;
         };
         dns_port = bound_port;
-        let proxy = uf_dns::DnsProxy::new(resolver.clone(), datagrams.clone());
+        let learner = learner.clone();
+        let proxy = uf_dns::DnsProxy::new(
+            resolver.clone(),
+            datagrams.clone(),
+            Box::new(move |name, addresses| {
+                learner.on_resolved(&uf_core::network_identity::last_known(), name, addresses);
+            }),
+        );
         let task = tokio::spawn(proxy.clone().run(socket, shutdown.clone()));
         if !wait_until(|| proxy.running()).await {
             tracing::error!("Transparent DNS relay baslatilamadi (port {dns_port})");
@@ -278,74 +448,84 @@ async fn serve(options: &Options, mut config: Config, dir: PathBuf) -> i32 {
             QuicMode::Block => uf_divert::QuicMode::Block,
         },
         capture_dns: use_worker_dns,
-        filter_dns: config.ad_block && !use_worker_dns,
+        ad_block: config.ad_block,
+        block_app_dns: config.ad_block && config.ad_block_lists.iter().any(|l| l == "doh"),
     };
     let registries = Registries {
-        datagrams,
+        datagrams: datagrams.clone(),
         hops: Arc::new(HopRegistry::default()),
         learner: learner.clone(),
-        // The network can change while the engine runs (Wi-Fi roaming, VPN).
-        network: Arc::new(uf_core::network_identity::current_cached),
+        network: Arc::new(uf_core::network_identity::last_known),
         process_filter: Some(process_filter),
     };
+    // Known before the first query is captured.
+    uf_core::local_names::refresh();
     let interceptor = match Interceptor::start(settings, registries) {
         Ok(interceptor) => interceptor,
         Err(error) => {
-            tracing::error!("{error}");
-            return running.finish(EXIT_WINDIVERT_OPEN_FAILED).await;
+            tracing::error!("{}", error.text);
+            // The supervisor tries the others again a few times.
+            return running
+                .finish(if error.needs_user {
+                    EXIT_WINDIVERT_OPEN_FAILED
+                } else {
+                    EXIT_WINDIVERT_UNAVAILABLE
+                })
+                .await;
         }
     };
     win::signal_ready_event(&options.ready_event);
+    if use_worker_dns {
+        flush_system_dns_cache();
+    }
 
     // Observe the packet loop and the DNS reader: any failure releases
     // interception.
     let dns_healthy = || dns_proxy.as_ref().is_none_or(|(proxy, _)| proxy.running());
     let mut reported = interceptor.hello_counts();
     let mut next_report = Instant::now() + HEALTH_REPORT_INTERVAL;
-    // While encrypted DNS is out: (next probe, the wait that led to it).
-    let mut probe: Option<(Instant, Duration)> = None;
-    while !win::shutdown_requested() && interceptor.running() && dns_healthy() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        learner.save_if_dirty();
-        // An outage of every encrypted upstream must not take name resolution
-        // down with it, and must not end protection for good either: queries
-        // go to the system's resolver until one answers a probe.
-        if let Some(resolver) = &resolver {
-            match probe {
-                None if resolver.worker_unavailable() => {
-                    tracing::error!(
-                        "Sifreli DNS sunuculari erisilemiyor; DNS sistem cozucusune birakildi, yanit verince geri alinacak"
+    let health = async {
+        while !win::shutdown_requested() && interceptor.running() && dns_healthy() {
+            tokio::time::sleep(POLL).await;
+            learner.save_if_dirty();
+            if Instant::now() >= next_report {
+                next_report = Instant::now() + HEALTH_REPORT_INTERVAL;
+                let current = interceptor.hello_counts();
+                let (seen, transformed) = (current.0 - reported.0, current.1 - reported.1);
+                reported = current;
+                // Quiet minutes stay out of the log.
+                if seen != 0 {
+                    tracing::info!(
+                        "Saglik (60 sn): ClientHello gorulen={seen} degistirilen={transformed}"
                     );
-                    interceptor.set_dns_bypass(true);
-                    probe = Some((Instant::now() + PROBE_FIRST, PROBE_FIRST));
                 }
-                Some((at, wait)) if Instant::now() >= at => {
-                    if resolver.probe().await {
-                        tracing::info!(
-                            "Sifreli DNS sunuculari yeniden erisilebilir; DNS korumasi geri acildi"
+            }
+        }
+    };
+    let dns_guard = async {
+        match &resolver {
+            Some(resolver) => {
+                tokio::select! {
+                    () = guard_dns(resolver, &interceptor) => {}
+                    () = dns_undeliverable(&datagrams) => {
+                        tracing::error!(
+                            "Guvenlik duvari DNS sorgularini kesiyor; DNS bu calisma boyunca sistem cozucusune birakildi"
                         );
-                        interceptor.set_dns_bypass(false);
-                        probe = None;
-                    } else {
-                        let wait = (wait * 2).min(PROBE_MAX);
-                        probe = Some((Instant::now() + wait, wait));
+                        interceptor.set_dns_bypass(true);
+                        flush_system_dns_cache();
+                        std::future::pending().await
                     }
                 }
-                _ => {}
             }
+            None => std::future::pending().await,
         }
-        if Instant::now() >= next_report {
-            next_report = Instant::now() + HEALTH_REPORT_INTERVAL;
-            let current = interceptor.hello_counts();
-            let (seen, transformed) = (current.0 - reported.0, current.1 - reported.1);
-            reported = current;
-            // Quiet minutes stay out of the log.
-            if seen != 0 {
-                tracing::info!(
-                    "Saglik (60 sn): ClientHello gorulen={seen} degistirilen={transformed}"
-                );
-            }
-        }
+    };
+    // Side by side: a probe that waits out several timeouts must not delay a
+    // stop or hide a dead packet loop.
+    tokio::select! {
+        () = health => {}
+        () = dns_guard => {}
+        () = follow_network() => {}
     }
 
     let requested = win::shutdown_requested();
@@ -382,6 +562,8 @@ impl Running {
     async fn finish(self, code: i32) -> i32 {
         let _ = self.stop.send(true);
         if let Some(updater) = self.updater {
+            // It may be minutes into a slow download: do not wait for that.
+            updater.abort();
             let _ = updater.await;
         }
         code
@@ -391,6 +573,21 @@ impl Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_stalls_only_while_queries_leave_and_none_arrive() {
+        let mut healthy = Delivery::default();
+        for i in 1..20 {
+            assert!(!healthy.stalled((i * 50, i * 50 - 40)));
+        }
+        // An idle PC, and a few queries on their way.
+        for _ in 0..10 {
+            assert!(!healthy.stalled((19 * 50 + 9, 19 * 50 - 40)));
+        }
+        let mut dropped = Delivery::default();
+        let seen: Vec<bool> = [4, 12, 20, 30].map(|n| dropped.stalled((n, 0))).into();
+        assert_eq!(seen, [false, false, false, true]);
+    }
 
     #[test]
     fn first_bound_skips_unusable_ports() {

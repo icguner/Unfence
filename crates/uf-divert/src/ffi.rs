@@ -45,7 +45,9 @@ pub const FLAG_DROP: u64 = 0x0002;
 pub const PARAM_QUEUE_LENGTH: u32 = 0;
 pub const PARAM_QUEUE_TIME: u32 = 1;
 pub const PARAM_QUEUE_SIZE: u32 = 2;
-const SHUTDOWN_BOTH: u32 = 3;
+const PARAM_VERSION_MAJOR: u32 = 3;
+const PARAM_VERSION_MINOR: u32 = 4;
+const SHUTDOWN_RECV: u32 = 1;
 
 type Handle = *mut c_void;
 const INVALID_HANDLE: Handle = -1isize as Handle;
@@ -74,6 +76,7 @@ type SendExFn = unsafe extern "C" fn(
 type ShutdownFn = unsafe extern "C" fn(Handle, u32) -> i32;
 type CloseFn = unsafe extern "C" fn(Handle) -> i32;
 type SetParamFn = unsafe extern "C" fn(Handle, u32, u64) -> i32;
+type GetParamFn = unsafe extern "C" fn(Handle, u32, *mut u64) -> i32;
 type CompileFn =
     unsafe extern "C" fn(*const c_char, u32, *mut c_char, u32, *mut *const c_char, *mut u32) -> i32;
 
@@ -84,6 +87,7 @@ struct Library {
     shutdown: ShutdownFn,
     close: CloseFn,
     set_param: SetParamFn,
+    get_param: GetParamFn,
     compile: CompileFn,
 }
 
@@ -128,6 +132,7 @@ fn load() -> Result<Library, String> {
         shutdown: symbol!("WinDivertShutdown", ShutdownFn),
         close: symbol!("WinDivertClose", CloseFn),
         set_param: symbol!("WinDivertSetParam", SetParamFn),
+        get_param: symbol!("WinDivertGetParam", GetParamFn),
         compile: symbol!("WinDivertHelperCompileFilter", CompileFn),
     })
 }
@@ -186,18 +191,86 @@ unsafe impl Sync for Divert {}
 pub enum OpenError {
     Library(String),
     Win32(u32),
+    /// Another program loaded this older driver first, and Windows keeps it
+    /// until a restart.
+    OldDriver(u64, u64),
+}
+
+impl OpenError {
+    /// Trying again cannot help: the user has to do something first.
+    pub fn needs_user(&self) -> bool {
+        match self {
+            Self::Library(_) | Self::OldDriver(..) => true,
+            Self::Win32(code) => matches!(code, 2 | 5 | 577 | 654 | 1275),
+        }
+    }
+}
+
+/// Holds the mutex WinDivert.dll takes while it loads the driver. Opening the
+/// device while another program is still loading it is a known crash of the
+/// signed driver (stop code 0xD1, basil00/WinDivert#408). It covers programs of
+/// the same session, such as other services. For the same reason the engine
+/// opens its handles one after another on one thread.
+struct DriverLoad(windows::Win32::Foundation::HANDLE);
+
+impl DriverLoad {
+    fn wait() -> Result<Self, OpenError> {
+        use windows::Win32::Foundation::WAIT_TIMEOUT;
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        // SAFETY: a named mutex, waited on by the thread that releases it.
+        unsafe {
+            let mutex = CreateMutexW(
+                None,
+                false,
+                windows::core::w!("WinDivertDriverInstallMutex"),
+            )
+            .map_err(|_| OpenError::Win32(last_error()))?;
+            let held = Self(mutex);
+            if WaitForSingleObject(mutex, 10_000) == WAIT_TIMEOUT {
+                return Err(OpenError::Win32(WAIT_TIMEOUT.0));
+            }
+            Ok(held)
+        }
+    }
+}
+
+impl Drop for DriverLoad {
+    fn drop(&mut self) {
+        // SAFETY: our handle; releasing a mutex that timed out only fails.
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
 }
 
 impl Divert {
     pub fn open(filter: &str, priority: i16, flags: u64) -> Result<Self, OpenError> {
         let library = library().map_err(OpenError::Library)?;
         let text = CString::new(filter).map_err(|_| OpenError::Win32(87))?;
+        let _loading = DriverLoad::wait()?;
         // SAFETY: `text` is NUL-terminated and outlives the call.
         let raw = unsafe { (library.open)(text.as_ptr(), LAYER_NETWORK, priority, flags) };
         if raw == INVALID_HANDLE || raw.is_null() {
             return Err(OpenError::Win32(last_error()));
         }
-        Ok(Self { raw, library })
+        let divert = Self { raw, library };
+        // 2.0 crashes Windows on packets without a whole transport header.
+        match (
+            divert.param(PARAM_VERSION_MAJOR),
+            divert.param(PARAM_VERSION_MINOR),
+        ) {
+            (Some(major), Some(minor)) if (major, minor) < (2, 2) => {
+                Err(OpenError::OldDriver(major, minor))
+            }
+            _ => Ok(divert),
+        }
+    }
+
+    fn param(&self, param: u32) -> Option<u64> {
+        let mut value = 0;
+        // SAFETY: valid open handle and output value.
+        (unsafe { (self.library.get_param)(self.raw, param, &mut value) } != 0).then_some(value)
     }
 
     pub fn set_param(&self, param: u32, value: u64) -> Result<(), u32> {
@@ -239,32 +312,30 @@ impl Divert {
         ))
     }
 
-    /// Sends one or more packets back to back; Err carries (error, bytes sent).
-    pub fn send(&self, packets: &[u8], addresses: &[Address]) -> Result<(), (u32, usize)> {
-        let mut sent = 0u32;
+    /// Sends one or more packets back to back. After an error the driver has
+    /// still tried the others, without saying which of them went out.
+    pub fn send(&self, packets: &[u8], addresses: &[Address]) -> Result<(), u32> {
         // SAFETY: both buffers are valid for the lengths passed.
         let ok = unsafe {
             (self.library.send_ex)(
                 self.raw,
                 packets.as_ptr().cast(),
                 packets.len() as u32,
-                &mut sent,
+                std::ptr::null_mut(),
                 0,
                 addresses.as_ptr(),
                 std::mem::size_of_val(addresses) as u32,
                 std::ptr::null_mut(),
             )
         };
-        if ok != 0 {
-            Ok(())
-        } else {
-            Err((last_error(), sent as usize))
-        }
+        if ok != 0 { Ok(()) } else { Err(last_error()) }
     }
 
+    /// Ends the receives only: what was already read can still be sent, and
+    /// closing the handle releases what the driver holds.
     pub fn shutdown(&self) {
         // SAFETY: valid open handle; shutdown is documented as thread-safe.
-        unsafe { (self.library.shutdown)(self.raw, SHUTDOWN_BOTH) };
+        unsafe { (self.library.shutdown)(self.raw, SHUTDOWN_RECV) };
     }
 }
 
@@ -279,6 +350,13 @@ impl Drop for Divert {
 pub fn open_error_text(error: &OpenError) -> String {
     match error {
         OpenError::Library(text) => text.clone(),
+        OpenError::OldDriver(major, minor) => format!(
+            "baska bir program eski WinDivert {major}.{minor} surucusunu yuklemis; o programi kapatip bilgisayari yeniden baslatin"
+        ),
+        OpenError::Win32(654) => {
+            "baska bir program uyumsuz bir WinDivert surucusu yuklemis; o programi kapatip bilgisayari yeniden baslatin".into()
+        }
+        OpenError::Win32(1753) => "Temel Filtreleme Altyapisi (BFE) hizmeti calismiyor".into(),
         OpenError::Win32(5) => "yonetici yetkisi gerekli".into(),
         OpenError::Win32(2) => "WinDivert surucu dosyasi bulunamadi".into(),
         OpenError::Win32(577) => "WinDivert surucu imzasi Windows tarafindan reddedildi".into(),
@@ -292,6 +370,7 @@ pub fn open_error_text(error: &OpenError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uf_proto::packet::Mode;
 
     /// Needs WinDivert.dll next to the test executable; run unelevated.
     #[test]
@@ -302,14 +381,30 @@ mod tests {
             dns_proxy_port: 1053,
             quic_mode: crate::QuicMode::Adaptive,
             capture_dns: true,
-            filter_dns: false,
+            ad_block: true,
+            block_app_dns: true,
         };
-        compile_filter(&settings.filter(None)).unwrap();
+        for forced in [None, Some(Mode::FakeAutoTtl), Some(Mode::ReverseOrder)] {
+            let settings = crate::Settings { forced, ..settings };
+            compile_filter(&settings.filter(None)).unwrap();
+        }
         assert!(compile_filter("tcp.DstPort == ").is_err());
         assert!(matches!(
             Divert::open("false", 0, 0),
             Err(OpenError::Win32(5))
         ));
+    }
+
+    #[test]
+    fn only_errors_a_retry_can_fix_are_retried() {
+        for code in [2, 5, 577, 654, 1275] {
+            assert!(OpenError::Win32(code).needs_user(), "{code}");
+        }
+        // BFE not up yet; the driver on its way out after another tool.
+        for code in [1753, 1072, 0x8032_0009] {
+            assert!(!OpenError::Win32(code).needs_user(), "{code}");
+        }
+        assert!(OpenError::OldDriver(2, 0).needs_user());
     }
 
     #[test]

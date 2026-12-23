@@ -2,17 +2,18 @@
 //!
 //! Connections belong to the applications, so nothing can be replayed. The
 //! packet loop only reports what it sees: a ClientHello leaving, then either a
-//! ServerHello or the connection being torn down first. A site whose untouched
-//! hello is torn down is taken as blocked; its next connections get a packet
-//! profile, and the first profile that is answered by a ServerHello is
-//! remembered. Sites that are never torn down are never touched.
+//! ServerHello or a refusal: the connection torn down first, or the hello
+//! swallowed (sent again and again while other servers do answer; a server
+//! that is down never gets this far, its handshake does not complete). A site
+//! whose untouched hello is refused is taken as blocked; its next connections
+//! get a packet profile, and the first profile that is answered by a
+//! ServerHello is remembered. Other sites are never touched.
 //!
-//! Only proven profiles are written to disk. A silent drop (no reset, no
-//! close) is not a verdict: it looks the same as a server that is down.
+//! Only proven profiles are written to disk.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use uf_flow::PeerAddr;
@@ -25,6 +26,12 @@ const MAX_HOSTS: usize = 1000;
 const MAX_ADDRESSES: usize = 4096;
 /// A site no profile opened is left alone this long, then tested afresh.
 const GIVE_UP_MS: u64 = 30 * 60 * 1000;
+/// Copies of one hello (the first and three retransmissions, one to three
+/// seconds) after which it counts as swallowed.
+const SWALLOWED_COPIES: u8 = 4;
+/// Refusals of hellos sent this soon after a strike belong to the same event
+/// (a server restart closes every connection and the retries at once).
+const STRIKE_MS: u64 = 2000;
 const FILE_VERSION: u64 = 3;
 
 /// Steps 1..=PROFILES.len() index `PROFILES`; 0 is the untouched hello.
@@ -56,8 +63,9 @@ struct Host {
     /// Profiles that already failed for this site in this round.
     tried: u8,
     proven: bool,
-    /// A proven profile survives one teardown: resets also just happen.
-    struck: bool,
+    /// When a proven profile was refused; it survives one such event,
+    /// because resets also just happen. 0: not since its last answer.
+    struck_ms: u64,
     /// Non-zero: every profile failed; untouched until this time.
     gave_up_until_ms: u64,
 }
@@ -65,6 +73,11 @@ struct Host {
 struct Flow {
     key: String,
     step: u8,
+    /// When the first copy of the hello left.
+    sent_ms: u64,
+    copies: u8,
+    /// Counted as swallowed already.
+    judged: bool,
     expires_ms: u64,
 }
 
@@ -72,9 +85,6 @@ struct Flow {
 struct State {
     hosts: HashMap<String, Host>,
     flows: HashMap<(PeerAddr, u16), Flow>,
-    /// The profile that last proved itself on each network: new blocked
-    /// sites start there, because the DPI box is the same for all of them.
-    preferred: HashMap<String, u8>,
     /// The site last seen by name at each address. Browsers often push the
     /// name into the hello's second packet; such a hello is taken to be for
     /// the site that address was last used for.
@@ -82,10 +92,21 @@ struct State {
     next_prune_ms: u64,
 }
 
+impl State {
+    fn remember_site(&mut self, address: PeerAddr, key: &str) {
+        if self.last_site.len() >= MAX_ADDRESSES && !self.last_site.contains_key(&address) {
+            self.last_site.clear();
+        }
+        self.last_site.insert(address, key.to_owned());
+    }
+}
+
 pub struct Learner {
     path: Option<PathBuf>,
     state: Mutex<State>,
     dirty: AtomicBool,
+    /// When a server last answered anything: proof that the line works.
+    answered_ms: AtomicU64,
 }
 
 fn key_for(network: &str, host: &str) -> String {
@@ -99,6 +120,25 @@ fn network_of(key: &str) -> &str {
     key.split_once('|').map_or("", |(network, _)| network)
 }
 
+/// The profile most sites on this network were proven with: new blocked
+/// sites start there, because the DPI box is the same for all of them. A
+/// count, not the latest success: a site that was never really blocked
+/// "proves" whatever profile it got, and must not steer every new one.
+fn start_step(hosts: &HashMap<String, Host>, network: &str) -> u8 {
+    let mut counts = [0usize; PROFILES.len() + 1];
+    for (key, host) in hosts {
+        if host.proven && network_of(key) == network {
+            counts[usize::from(host.step)] += 1;
+        }
+    }
+    // max_by_key keeps the last maximum: walking backwards, ties (and no
+    // data) go to the earlier profile.
+    (1..counts.len())
+        .rev()
+        .max_by_key(|&step| counts[step])
+        .map_or(1, |step| step as u8)
+}
+
 impl Learner {
     /// An empty path keeps everything in memory.
     pub fn new(path: impl Into<PathBuf>) -> Self {
@@ -107,6 +147,7 @@ impl Learner {
             path: (!path.as_os_str().is_empty()).then_some(path),
             state: Mutex::default(),
             dirty: AtomicBool::new(false),
+            answered_ms: AtomicU64::new(0),
         }
     }
 
@@ -132,7 +173,6 @@ impl Learner {
         };
         let mut state = self.lock();
         state.hosts.clear();
-        state.preferred.clear();
         let mut legacy = Vec::new();
         for (key, value) in domains {
             let profile = value.as_str().unwrap_or("").split(';').next().unwrap_or("");
@@ -141,14 +181,13 @@ impl Learner {
             }
             match step_of(profile) {
                 Some(step) => {
-                    state.preferred.insert(network_of(key).to_owned(), step);
                     state.hosts.insert(
                         key.clone(),
                         Host {
                             step,
                             tried: 0,
                             proven: true,
-                            struck: false,
+                            struck_ms: 0,
                             gave_up_until_ms: 0,
                         },
                     );
@@ -158,17 +197,36 @@ impl Learner {
             }
         }
         for key in legacy {
-            let step = state.preferred.get(network_of(&key)).copied().unwrap_or(1);
+            let step = start_step(&state.hosts, network_of(&key));
             state.hosts.insert(
                 key,
                 Host {
                     step,
                     tried: 0,
                     proven: false,
-                    struck: false,
+                    struck_ms: 0,
                     gave_up_until_ms: 0,
                 },
             );
+        }
+    }
+
+    /// A server completed a handshake: the line works, so a hello that keeps
+    /// being sent again is being swallowed on its way.
+    pub fn on_answer(&self, now_ms: u64) {
+        self.answered_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    /// `host` was resolved to `addresses`. A blocked site is remembered at
+    /// each, for hellos that do not show their name; an open one is not, so it
+    /// cannot take a shared address away from a blocked one.
+    pub fn on_resolved(&self, network: &str, host: &str, addresses: &[PeerAddr]) {
+        let key = key_for(network, host);
+        let mut state = self.lock();
+        if state.hosts.contains_key(&key) {
+            for &address in addresses {
+                state.remember_site(address, &key);
+            }
         }
     }
 
@@ -190,17 +248,22 @@ impl Learner {
             state.flows.retain(|_, flow| flow.expires_ms > now_ms);
         }
         let flow_key = (server, client_port);
-        if let Some(flow) = state.flows.get(&flow_key) {
-            return mode_of(flow.step);
+        if let Some(flow) = state.flows.get_mut(&flow_key) {
+            flow.copies = flow.copies.saturating_add(1);
+            let (key, step, sent_ms) = (flow.key.clone(), flow.step, flow.sent_ms);
+            if !flow.judged
+                && flow.copies >= SWALLOWED_COPIES
+                && self.answered_ms.load(Ordering::Relaxed) > sent_ms
+            {
+                flow.judged = true;
+                self.refused(&mut state, key, step, sent_ms, now_ms);
+            }
+            return mode_of(step);
         }
         let key = match host {
             Some(host) => {
                 let key = key_for(network, host);
-                if state.last_site.len() >= MAX_ADDRESSES && !state.last_site.contains_key(&server)
-                {
-                    state.last_site.clear();
-                }
-                state.last_site.insert(server, key.clone());
+                state.remember_site(server, &key);
                 key
             }
             // Only a site this network already knows as blocked is worth the
@@ -227,6 +290,9 @@ impl Learner {
                 Flow {
                     key,
                     step,
+                    sent_ms: now_ms,
+                    copies: 1,
+                    judged: false,
                     expires_ms: now_ms + FLOW_TTL_MS,
                 },
             );
@@ -236,6 +302,7 @@ impl Learner {
 
     /// The server answered the hello of this connection.
     pub fn on_server_hello(&self, server: PeerAddr, client_port: u16, now_ms: u64) {
+        self.on_answer(now_ms);
         let mut state = self.lock();
         let Some(flow) = state.flows.remove(&(server, client_port)) else {
             return;
@@ -247,9 +314,10 @@ impl Learner {
             return;
         };
         if flow.step == 0 {
-            // Answered untouched after every profile had failed: it was not
-            // the DPI box. Start over with a clean slate.
-            if host.gave_up_until_ms != 0 {
+            // Answered untouched, although a connection beside it was refused
+            // or every profile had failed: it was not the DPI box. Start over
+            // with a clean slate.
+            if !host.proven {
                 state.hosts.remove(&flow.key);
             }
             return;
@@ -257,7 +325,7 @@ impl Learner {
         if flow.step != host.step || host.gave_up_until_ms != 0 {
             return;
         }
-        host.struck = false;
+        host.struck_ms = 0;
         if !host.proven {
             host.proven = true;
             host.tried = 0;
@@ -268,9 +336,6 @@ impl Learner {
                 name_of(flow.step)
             );
         }
-        state
-            .preferred
-            .insert(network_of(&flow.key).to_owned(), flow.step);
     }
 
     /// The connection was reset or closed from the server side. Only counts
@@ -280,74 +345,75 @@ impl Learner {
         let Some(flow) = state.flows.remove(&(server, client_port)) else {
             return;
         };
-        if flow.expires_ms <= now_ms {
-            return;
+        if flow.expires_ms > now_ms && !flow.judged {
+            self.refused(&mut state, flow.key, flow.step, flow.sent_ms, now_ms);
         }
-        let state = &mut *state;
-        let Some(host) = state.hosts.get_mut(&flow.key) else {
-            if flow.step != 0 {
+    }
+
+    /// The hello sent to site `key` with profile `step` at `sent_ms` failed.
+    fn refused(&self, state: &mut State, key: String, step: u8, sent_ms: u64, now_ms: u64) {
+        let Some(host) = state.hosts.get_mut(&key) else {
+            if step != 0 {
                 return; // forgotten meanwhile
             }
             if state.hosts.len() >= MAX_HOSTS {
-                // Make room among sites that never proved anything.
-                let Some(victim) = state
+                // Make room among sites that never proved anything, else forget
+                // any one of them: a full table must not end learning for
+                // good, and a forgotten site is relearned after one failure.
+                let victim = state
                     .hosts
                     .iter()
-                    .find(|(_, host)| !host.proven)
-                    .map(|(key, _)| key.clone())
-                else {
-                    return;
-                };
-                state.hosts.remove(&victim);
+                    .min_by_key(|(_, host)| host.proven)
+                    .map(|(key, host)| (key.clone(), host.proven));
+                if let Some((victim, proven)) = victim {
+                    state.hosts.remove(&victim);
+                    if proven {
+                        self.dirty.store(true, Ordering::Relaxed);
+                    }
+                }
             }
-            let step = state
-                .preferred
-                .get(network_of(&flow.key))
-                .copied()
-                .unwrap_or(1);
+            let step = start_step(&state.hosts, network_of(&key));
             tracing::info!(
-                "{}: engel goruldu, sonraki baglantida '{}' denenecek",
-                flow.key,
+                "{key}: engel goruldu, sonraki baglantida '{}' denenecek",
                 name_of(step)
             );
             state.hosts.insert(
-                flow.key,
+                key,
                 Host {
                     step,
                     tried: 0,
                     proven: false,
-                    struck: false,
+                    struck_ms: 0,
                     gave_up_until_ms: 0,
                 },
             );
             return;
         };
-        if flow.step != host.step || host.gave_up_until_ms != 0 {
+        if step != host.step || host.gave_up_until_ms != 0 {
             return;
         }
-        if host.proven && !host.struck {
-            host.struck = true;
+        if host.proven && host.struck_ms == 0 {
+            host.struck_ms = now_ms;
+            return;
+        }
+        if host.proven && sent_ms < host.struck_ms + STRIKE_MS {
             return;
         }
         if host.proven {
             host.proven = false;
             self.dirty.store(true, Ordering::Relaxed);
         }
-        host.struck = false;
+        host.struck_ms = 0;
         host.tried += 1;
         if usize::from(host.tried) >= PROFILES.len() {
             host.gave_up_until_ms = now_ms + GIVE_UP_MS;
-            tracing::info!(
-                "{}: hicbir paket profili acmadi; 30 dk dokunulmayacak",
-                flow.key
-            );
+            tracing::info!("{key}: hicbir paket profili acmadi; 30 dk dokunulmayacak");
             return;
         }
         host.step = host.step % PROFILES.len() as u8 + 1;
         tracing::info!(
-            "{}: '{}' acmadi, sirada '{}'",
-            flow.key,
-            name_of(flow.step),
+            "{key}: '{}' acmadi, sirada '{}'",
+            name_of(step),
             name_of(host.step)
         );
     }
@@ -378,7 +444,6 @@ impl Learner {
         {
             let mut state = self.lock();
             state.hosts.clear();
-            state.preferred.clear();
             state.flows.clear();
             state.last_site.clear();
         }
@@ -434,7 +499,7 @@ mod tests {
             assert_eq!(connect(&learner, port, "open.test", true, 1000), Mode::None);
         }
         assert!(learner.is_empty());
-        // A hello nobody answers is not a verdict.
+        // A hello nobody answers, sent once, is not a verdict.
         learner.on_hello(NET, server(), 99, Some("slow.test"), 1000);
         assert_eq!(
             learner.on_hello(NET, server(), 100, Some("slow.test"), 60_000),
@@ -477,6 +542,44 @@ mod tests {
     }
 
     #[test]
+    fn new_blocked_sites_start_with_the_profile_most_sites_proved() {
+        let learner = Learner::new("");
+        // Two sites opened with packet-autottl, then one never-blocked site
+        // "proves" packet-seqovl after an ordinary reset.
+        for (port, site) in [(1, "a.test"), (3, "b.test")] {
+            connect(&learner, port, site, false, 1000);
+            connect(&learner, port + 1, site, true, 2000);
+        }
+        connect(&learner, 5, "flaky.test", false, 3000);
+        connect(&learner, 6, "flaky.test", false, 4000);
+        connect(&learner, 7, "flaky.test", true, 5000);
+        assert_eq!(learner.len(), 3);
+        connect(&learner, 8, "new.test", false, 6000);
+        assert_eq!(
+            learner.on_hello(NET, server(), 9, Some("new.test"), 7000),
+            Mode::FakeAutoTtl
+        );
+    }
+
+    #[test]
+    fn a_full_table_still_learns_new_sites() {
+        let learner = Learner::new("");
+        for i in 0..MAX_HOSTS {
+            let site = format!("s{i}.test");
+            connect(&learner, 1, &site, false, 1000);
+            connect(&learner, 1, &site, true, 2000);
+        }
+        assert_eq!(learner.len(), MAX_HOSTS);
+        connect(&learner, 1, "new.test", false, 3000);
+        assert_eq!(
+            connect(&learner, 1, "new.test", true, 4000),
+            Mode::FakeAutoTtl
+        );
+        assert_eq!(learner.len(), MAX_HOSTS);
+        assert!(learner.learned().iter().any(|(k, _)| k == "home|new.test"));
+    }
+
+    #[test]
     fn a_retransmitted_hello_gets_the_same_treatment_and_one_verdict() {
         let learner = Learner::new("");
         connect(&learner, 1, "blocked.test", false, 1000);
@@ -512,11 +615,67 @@ mod tests {
         connect(&learner, 4, "blocked.test", true, 4000);
         connect(&learner, 5, "blocked.test", false, 5000);
         assert_eq!(learner.len(), 1);
-        connect(&learner, 6, "blocked.test", false, 6000);
+        // A server restart closes the retry as well: still one event.
+        connect(&learner, 6, "blocked.test", false, 5500);
+        assert_eq!(learner.len(), 1);
+        connect(&learner, 7, "blocked.test", false, 9000);
         assert!(learner.is_empty());
         assert_eq!(
-            learner.on_hello(NET, server(), 7, Some("blocked.test"), 7000),
+            learner.on_hello(NET, server(), 8, Some("blocked.test"), 9500),
             Mode::SequenceOverlap
+        );
+    }
+
+    #[test]
+    fn a_swallowed_hello_is_a_refusal_only_while_others_are_answered() {
+        let learner = Learner::new("");
+        let send = |port, now| {
+            (0..6)
+                .map(|copy| learner.on_hello(NET, server(), port, Some("silent.test"), now + copy))
+                .collect::<Vec<_>>()
+        };
+        // Nothing else is answered either: the line is down.
+        learner.on_answer(1000);
+        assert_eq!(send(1, 1000), [Mode::None; 6]);
+        assert_eq!(send(2, 2000), [Mode::None; 6]);
+        // Every copy of one connection gets the same treatment, and each
+        // swallowed connection moves the site on by one profile.
+        learner.on_answer(3001);
+        assert_eq!(send(3, 3000), [Mode::None; 6]);
+        learner.on_close(server(), 3, 3500); // no second verdict
+        for (index, (_, mode)) in PROFILES.iter().enumerate() {
+            let now = 4000 + index as u64 * 1000;
+            learner.on_answer(now + 1);
+            assert_eq!(send(10 + index as u16, now), [*mode; 6]);
+        }
+        assert_eq!(send(30, 20_000), [Mode::None; 6]);
+    }
+
+    #[test]
+    fn an_untouched_answer_beside_a_refusal_clears_the_mark() {
+        let learner = Learner::new("");
+        for port in [1, 2] {
+            learner.on_hello(NET, server(), port, Some("open.test"), 1000);
+        }
+        learner.on_close(server(), 1, 1020);
+        learner.on_server_hello(server(), 2, 1030);
+        assert_eq!(
+            learner.on_hello(NET, server(), 3, Some("open.test"), 2000),
+            Mode::None
+        );
+    }
+
+    #[test]
+    fn a_blocked_site_is_known_at_an_address_it_was_just_resolved_to() {
+        let learner = Learner::new("");
+        connect(&learner, 1, "blocked.test", false, 1000);
+        connect(&learner, 2, "blocked.test", true, 2000);
+        let fresh = PeerAddr::parse("203.0.113.77").unwrap();
+        learner.on_resolved(NET, "blocked.test", &[fresh]);
+        learner.on_resolved(NET, "open.test", &[fresh]);
+        assert_eq!(
+            learner.on_hello(NET, fresh, 3, None, 3000),
+            Mode::FakeAutoTtl
         );
     }
 

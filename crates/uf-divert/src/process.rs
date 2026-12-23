@@ -111,7 +111,12 @@ impl Filter {
         // shortcut: an unresolved owner is left alone even with exclude-only
         // rules, because it might be the excluded process; the padded table
         // fetch keeps unresolved owners rare. Revisit if users report misses.
-        let intercept = !image.is_empty() && self.rules.allows_image(&image);
+        let intercept = !image.is_empty()
+            && if endpoint.remote_port == 53 && is_dns_client(&image) {
+                self.rules.allows_dns_client(&image)
+            } else {
+                self.rules.allows_image(&image)
+            };
         let resolved = !image.is_empty();
         let mut state = self.lock();
         if state.endpoints.len() >= MAXIMUM_CACHED && !state.endpoints.contains_key(endpoint) {
@@ -182,6 +187,16 @@ fn make_room(state: &mut State, now_ms: u64) {
     for (_, _, endpoint) in &candidates[..evict] {
         state.endpoints.remove(endpoint);
     }
+}
+
+/// Windows' DNS Client service runs in a svchost.exe.
+fn is_dns_client(image: &str) -> bool {
+    image.ends_with("\\windows\\system32\\svchost.exe")
+}
+
+/// The connection belongs to Windows' own DNS Client (or a service like it).
+pub(crate) fn owned_by_dns_client(pid: u32) -> bool {
+    is_dns_client(&process_image(pid))
 }
 
 /// Lower-case image path with backslashes, "system" for PID 4, empty when unknown.
@@ -296,7 +311,7 @@ fn u32_at(row: &[u8], at: usize) -> u32 {
 }
 
 /// Owner PID of the tuple from the system TCP/UDP tables.
-fn owner(endpoint: &Endpoint) -> Option<u32> {
+pub(crate) fn owner(endpoint: &Endpoint) -> Option<u32> {
     let kind = usize::from(endpoint.udp) * 2 + usize::from(endpoint.ipv6);
     let cached = {
         let tables = snapshots().lock().unwrap_or_else(|p| p.into_inner());
@@ -430,6 +445,18 @@ mod tests {
         assert_eq!(owner(&endpoint_of(&newer)), Some(std::process::id()));
         let image = process_image(std::process::id());
         assert!(image.ends_with(".exe"), "{image}");
+    }
+
+    #[test]
+    fn names_windows_looks_up_ignore_the_include_list_but_not_an_exclude() {
+        let service = "c:\\windows\\system32\\svchost.exe";
+        assert!(is_dns_client(service));
+        assert!(!is_dns_client("c:\\apps\\svchost.exe"));
+        let only_chrome = Rules::new(&["chrome.exe"], &[] as &[&str]);
+        assert!(only_chrome.allows_dns_client(service));
+        assert!(!only_chrome.allows_image(service));
+        let excluded = Rules::new(&["chrome.exe"], &["svchost.exe"]);
+        assert!(!excluded.allows_dns_client(service));
     }
 
     #[test]

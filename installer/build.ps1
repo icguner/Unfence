@@ -13,6 +13,15 @@ if (-not (Test-Path (Join-Path $BuildDir 'unfence.exe'))) {
 if (-not (Test-Path (Join-Path $BuildDir 'WinDivert64.sys'))) {
     & (Join-Path $PSScriptRoot 'fetch-windivert.ps1') -OutDir $BuildDir
 }
+# Only the official, Microsoft-signed 2.2.2 driver is ever shipped.
+foreach ($file in @{
+        'WinDivert64.sys' = '8DA085332782708D8767BCACE5327A6EC7283C17CFB85E40B03CD2323A90DDC2'
+        'WinDivert.dll'   = 'C1E060EE19444A259B2162F8AF0F3FE8C4428A1C6F694DCE20DE194AC8D7D9A2'
+    }.GetEnumerator()) {
+    if ((Get-FileHash (Join-Path $BuildDir $file.Key) -Algorithm SHA256).Hash -ne $file.Value) {
+        throw "$($file.Key) in $BuildDir is not the official WinDivert 2.2.2 file"
+    }
+}
 
 $iscc = @(
     "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
@@ -66,3 +75,10 @@ $logo.Dispose()
 
 & $iscc "/DAppVersion=$Version" "/DBuildDir=$((Resolve-Path $BuildDir).Path)" (Join-Path $PSScriptRoot 'unfence.iss')
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+# Fixed names, so releases/latest/download links keep working; the second is the
+# one published for 2.0.1.
+$dist = Join-Path $PSScriptRoot '..\dist'
+foreach ($name in 'Unfence-Setup.exe', 'SplitHello-Setup.exe') {
+    Copy-Item "$dist\Unfence-Setup-$Version.exe" "$dist\$name" -Force
+}

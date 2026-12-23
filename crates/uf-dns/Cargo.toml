@@ -17,6 +17,10 @@ socket2 = "0.6"
 tokio = { version = "1", features = ["net", "time", "rt", "macros", "sync"] }
 tracing = "0.1"
 
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = ["Win32_Networking_WinSock"]
+
 [dev-dependencies]
 uf-proto = { path = "../uf-proto", features = ["testing"] }
 tokio = { version = "1", features = ["full"] }

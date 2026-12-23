@@ -4,7 +4,10 @@
 //! driver hands over only the packet that starts a TLS ClientHello, which is
 //! re-injected transformed (a decoy first, or cut inside the hostname), and
 //! the SYN-ACK, whose TTL gives the path length. UDP/53 is reflected into the
-//! DNS proxy. Nothing else is captured, so a dead engine cannot hold traffic.
+//! DNS proxy. With ad blocking on, DNS over TCP and (when asked for) the
+//! encrypted resolvers applications bring along are read too, so they cannot
+//! look an ad host up past the lists. Nothing else is captured, so a dead
+//! engine cannot hold traffic.
 //! `Processor` holds all per-packet logic and is driven by tests without the
 //! driver; `Interceptor` owns the handles and the thread.
 
@@ -16,17 +19,48 @@ use std::time::Duration;
 use uf_core::clock::now_ms;
 use uf_core::recovery;
 use uf_flow::quic::{AdaptiveRegistry, Decision};
-use uf_flow::{DatagramRegistry, DatagramRoute, HopRegistry, route_datagram};
+use uf_flow::{DatagramRegistry, DatagramRoute, HopRegistry, PeerAddr, route_datagram};
+use uf_proto::dns::{self, Query};
 use uf_proto::packet::{self as strategy, Mode};
 use uf_proto::tls::ClientHello;
 use uf_strategy::Learner;
 
 use crate::ffi::{self, Address, Divert};
 use crate::packet::{self, MTU_MAX, Parsed, TCP_ACK, TCP_FIN, TCP_RST, TCP_SYN, Transport};
-use crate::process::{Endpoint, Filter};
+use crate::process::{self, Endpoint, Filter};
 
 const HTTPS_PORT: u16 = 443;
 const DNS_PORT: u16 = 53;
+/// DNS over TLS (TCP) and over QUIC (UDP).
+const DOT_PORT: u16 = 853;
+/// Public resolvers applications dial by address, so no hostname gives the
+/// DoH request away: Cloudflare, Google, Quad9, AdGuard, OpenDNS, DNS.SB.
+const RESOLVERS: [&str; 24] = [
+    "1.1.1.1",
+    "1.0.0.1",
+    "8.8.8.8",
+    "8.8.4.4",
+    "9.9.9.9",
+    "149.112.112.112",
+    "94.140.14.14",
+    "94.140.15.15",
+    "208.67.222.222",
+    "208.67.220.220",
+    "185.222.222.222",
+    "45.11.45.11",
+    "2606:4700:4700::1111",
+    "2606:4700:4700::1001",
+    "2001:4860:4860::8888",
+    "2001:4860:4860::8844",
+    "2620:fe::fe",
+    "2620:fe::9",
+    "2a10:50c0::ad1:ff",
+    "2a10:50c0::ad2:ff",
+    "2620:119:35::35",
+    "2620:119:53::53",
+    "2a09::",
+    "2a11::",
+];
 const PRIORITY: i16 = 123;
 const BATCH: usize = 64;
 
@@ -35,6 +69,8 @@ const BATCH: usize = 64;
 // failures is treated as a dead handle and stops the engine.
 const FATAL_SEND_FAILURES: u32 = 16;
 const FATAL_SEND_WINDOW_MS: u64 = 500;
+/// Looks a second apart: far above any retry or send, below what a user waits for.
+const STALLED_LOOKS: u32 = 10;
 const SEND_STREAK_GAP_MS: u64 = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,9 +89,12 @@ pub struct Settings {
     pub quic_mode: QuicMode,
     /// Worker DNS: every query is reflected into the DNS proxy.
     pub capture_dns: bool,
-    /// System DNS with protection lists: queries are read on their way to
-    /// the system's resolver and only listed names are answered here.
-    pub filter_dns: bool,
+    /// Protection lists are on: queries on their way to a resolver, over UDP
+    /// (system DNS) or TCP, are read and only listed names are refused here.
+    pub ad_block: bool,
+    /// Applications' own encrypted resolvers (DoT, DoQ, DoH by address) are
+    /// refused, so their lookups fall back to the DNS that is filtered.
+    pub block_app_dns: bool,
 }
 
 const CLIENT_HELLO: u8 = 0x01;
@@ -89,17 +128,48 @@ impl Settings {
                 " or (udp and outbound and (udp.DstPort == {DNS_PORT} or udp.SrcPort == {}))",
                 self.dns_proxy_port
             )
-        } else if self.filter_dns {
+        } else if self.ad_block {
             format!(" or (udp and outbound and udp.DstPort == {DNS_PORT})")
         } else {
             String::new()
         };
-        // Keep in step with `starts_handshake` and `observe_server`.
+        let tcp_dns = if self.ad_block {
+            format!(
+                " or (tcp and outbound and tcp.DstPort == {DNS_PORT} and tcp.PayloadLength > 2)"
+            )
+        } else {
+            String::new()
+        };
+        let app_dns = if self.block_app_dns {
+            let resolvers = RESOLVERS.map(|ip| {
+                let field = if ip.contains(':') { "ipv6" } else { "ip" };
+                format!("{field}.DstAddr == {ip}")
+            });
+            format!(
+                " or (outbound and (tcp.DstPort == {DOT_PORT} or udp.DstPort == {DOT_PORT} or \
+                 (udp.DstPort == {HTTPS_PORT} and ({}))))",
+                resolvers.join(" or ")
+            )
+        } else {
+            String::new()
+        };
+        // Keep in step with `starts_handshake` and `observe_server`. A fixed
+        // profile has no verdict to wait for, so the server's packets stay in
+        // the kernel, except the SYN-ACK that sizes an auto-TTL decoy.
+        let answers = match self.forced {
+            None => {
+                "(tcp.Syn or tcp.Rst or tcp.Fin or \
+                 (tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x02))"
+            }
+            Some(Mode::FakeAutoTtl) => "tcp.Syn",
+            Some(_) => "false",
+        };
+        // Packets another driver injected are left alone: two programs that
+        // each take up the other's would pass one around in circles.
         format!(
-            "!loopback and ((tcp and ((outbound and tcp.DstPort == {HTTPS_PORT} and \
+            "!impostor and !loopback and ((tcp and ((outbound and tcp.DstPort == {HTTPS_PORT} and \
              tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x01) or \
-             (inbound and tcp.SrcPort == {HTTPS_PORT} and (tcp.Syn or tcp.Rst or tcp.Fin or \
-             (tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x02))))){dns}{quic})"
+             (inbound and tcp.SrcPort == {HTTPS_PORT} and {answers}))){dns}{tcp_dns}{app_dns}{quic})"
         )
     }
 }
@@ -170,16 +240,36 @@ pub struct Processor {
     quic: AdaptiveRegistry,
     /// Worker down: queries go on to the system's resolver, as in system DNS.
     dns_bypass: AtomicBool,
+    /// `RESOLVERS` parsed; empty when applications may use their own.
+    resolvers: Vec<PeerAddr>,
+    /// Test seams: the owner-table walk, and whether a process is Windows' own
+    /// DNS client.
+    owner: fn(&Endpoint) -> Option<u32>,
+    dns_client: fn(u32) -> bool,
+    /// Windows asks an encrypted resolver itself: said once in the log.
+    windows_dns_seen: AtomicBool,
     hellos: AtomicU64,
     transformed: AtomicU64,
 }
 
 impl Processor {
     pub fn new(settings: Settings, registries: Registries) -> Self {
+        let resolvers = if settings.block_app_dns {
+            RESOLVERS
+                .iter()
+                .filter_map(|ip| PeerAddr::parse(ip))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             settings,
             registries,
             dns_bypass: AtomicBool::new(false),
+            resolvers,
+            owner: process::owner,
+            dns_client: process::owned_by_dns_client,
+            windows_dns_seen: AtomicBool::new(false),
             quic: AdaptiveRegistry::default(),
             hellos: AtomicU64::new(0),
             transformed: AtomicU64::new(0),
@@ -220,6 +310,61 @@ impl Processor {
         }
     }
 
+    /// An application's own encrypted DNS: DoT and DoQ by their port, DoH by
+    /// the address of a well-known resolver.
+    fn is_app_dns(&self, data: &[u8], p: &Parsed) -> bool {
+        let port = packet::destination_port(data, p);
+        let encrypted_dns = match port {
+            DOT_PORT => self.settings.block_app_dns,
+            HTTPS_PORT => self.resolvers.contains(&packet::address(data, p, true)),
+            _ => false,
+        };
+        if !encrypted_dns {
+            return false;
+        }
+        match (self.owner)(&Self::endpoint(data, p, true)) {
+            // This engine asks the same resolvers over TCP/443, so there an
+            // owner that cannot be told is left alone.
+            None => port == DOT_PORT || p.transport == Some(Transport::Udp),
+            Some(pid) if pid == std::process::id() => false,
+            // Refusing Windows' own would leave the PC without any DNS.
+            Some(pid) if (self.dns_client)(pid) => {
+                if !self.windows_dns_seen.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "Windows'un kendi sifreli DNS'i acik: adlar bu programa ugramadan cozuluyor"
+                    );
+                }
+                false
+            }
+            Some(_) => true,
+        }
+    }
+
+    /// Ends the connection on both sides instead of forwarding the packet:
+    /// the server never gets it and the application fails fast.
+    fn reset(data: &[u8], p: &Parsed, mut address: Address, out: &mut Batch) {
+        if let Some((to_server, to_client)) = packet::build_resets(data, p) {
+            address.set_checksums_valid();
+            out.push(&to_server, address);
+            address.set_outbound(false);
+            out.push(&to_client, address);
+        }
+    }
+
+    /// Windows itself asks a well-known resolver over DoH.
+    fn is_windows_dns(&self, data: &[u8], p: &Parsed) -> bool {
+        self.resolvers.contains(&packet::address(data, p, true))
+            && (self.owner)(&Self::endpoint(data, p, true)).is_some_and(self.dns_client)
+    }
+
+    /// Only the server Windows chose can handle it: a name of the local
+    /// network, or an update of a zone.
+    fn needs_system_dns(data: &[u8], p: &Parsed) -> bool {
+        let mut query = Query::default();
+        let parsed = dns::parse_query(&data[p.payload_offset..], &mut query);
+        query.opcode != 0 || (parsed && uf_core::local_names::is_local(&query.name))
+    }
+
     /// Handles one captured packet, queueing what must be sent in `out`.
     pub fn process(&self, data: &mut [u8], mut address: Address, out: &mut Batch, now: u64) {
         let Some(p) = packet::parse(data) else {
@@ -249,8 +394,11 @@ impl Processor {
 
         // The filter already selects these; anything else is forwarded as it
         // came, as are the processes a rule leaves alone.
-        let wanted = packet::destination_port(data, p) == HTTPS_PORT
-            && starts_handshake(&data[p.payload_offset..], CLIENT_HELLO)
+        let port = packet::destination_port(data, p);
+        let payload = &data[p.payload_offset..];
+        let wanted = (port == DNS_PORT
+            || port == DOT_PORT
+            || (port == HTTPS_PORT && starts_handshake(payload, CLIENT_HELLO)))
             && self.filter().is_none_or(|f| {
                 f.should_intercept(&Self::endpoint(data, p, true), true, true, now)
             });
@@ -258,23 +406,48 @@ impl Processor {
             out.push(data, address);
             return;
         }
-        self.hellos.fetch_add(1, Ordering::Relaxed);
         // A long hello spans packets and only its first is here: the hostname
         // is known only when it sits in this one.
-        let hello = uf_proto::tls::client_hello_prefix(&data[p.payload_offset..]);
+        let hello = if port == HTTPS_PORT {
+            uf_proto::tls::client_hello_prefix(payload)
+        } else {
+            ClientHello::default()
+        };
+        // shortcut: over TCP only a query that starts its segment, right
+        // after its length, is read; reassemble if an application is found
+        // that sends them apart.
+        let refused = if port == DNS_PORT {
+            self.settings.ad_block && payload.get(2..).and_then(Self::blocked_query).is_some()
+        } else {
+            self.is_app_dns(data, p)
+                && !(hello.has_sni() && uf_adblock::global().allows(&hello.server_name))
+        };
+        if refused {
+            tracing::debug!(
+                "Uygulamanin kendi DNS'i kesildi: {}:{port}",
+                packet::address(data, p, true)
+            );
+            if hello.has_sni() {
+                uf_adblock::record_blocked(&hello.server_name);
+            }
+            Self::reset(data, p, address, out);
+            return;
+        }
+        if port != HTTPS_PORT {
+            out.push(data, address);
+            return;
+        }
+        self.hellos.fetch_add(1, Ordering::Relaxed);
         // shortcut: a name that sits in a later packet of a long hello is not
         // seen here (the DNS proxy still refuses it in Worker DNS mode); hold
         // the first packet for the second if that gap matters.
-        if hello.has_sni() && uf_adblock::global().blocks(&hello.server_name) {
+        if hello.has_sni()
+            && uf_adblock::global().blocks(&hello.server_name)
+            && !self.is_windows_dns(data, p)
+        {
             uf_adblock::record_blocked(&hello.server_name);
             tracing::debug!("Reklam/izleyici engellendi: {}", hello.server_name);
-            // Nothing reaches the ad host, and the application fails fast.
-            if let Some((to_server, to_client)) = packet::build_resets(data, p) {
-                address.set_checksums_valid();
-                out.push(&to_server, address);
-                address.set_outbound(false);
-                out.push(&to_client, address);
-            }
+            Self::reset(data, p, address, out);
             return;
         }
         let mode = self.settings.forced.unwrap_or_else(|| {
@@ -315,6 +488,7 @@ impl Processor {
                 self.registries
                     .hops
                     .observe(server, client_port, packet::ttl(data, p), now);
+                self.registries.learner.on_answer(now);
             }
         } else if self.settings.forced.is_some() {
             // A fixed profile learns nothing.
@@ -452,8 +626,8 @@ impl Processor {
         );
         let outbound = address.outbound();
         let route = route_datagram(outbound, sp, dp, DNS_PORT, s.dns_proxy_port);
-        let scoped =
-            (outbound && (dp == DNS_PORT || dp == HTTPS_PORT)) || (!outbound && sp == HTTPS_PORT);
+        let scoped = (outbound && matches!(dp, DNS_PORT | DOT_PORT | HTTPS_PORT))
+            || (!outbound && sp == HTTPS_PORT);
         let bypass = scoped
             && self.filter().is_some_and(|f| {
                 !f.should_intercept(&Self::endpoint(data, p, outbound), outbound, false, now)
@@ -462,7 +636,15 @@ impl Processor {
             out.push(data, *address);
             return;
         }
-        if outbound && dp == DNS_PORT && (!s.capture_dns || self.dns_bypass.load(Ordering::Relaxed))
+        // Dropped, not answered: QUIC clients fall back to TCP or plain DNS.
+        if outbound && self.is_app_dns(data, p) {
+            return;
+        }
+        if outbound
+            && dp == DNS_PORT
+            && (!s.capture_dns
+                || self.dns_bypass.load(Ordering::Relaxed)
+                || Self::needs_system_dns(data, p))
         {
             // The name never resolves, so nothing is ever sent to the host,
             // over TCP or QUIC, whichever packet would have carried its name.
@@ -542,17 +724,21 @@ impl Processor {
         }
     }
 
+    /// The query in a DNS message when its name is on a protection list.
+    fn blocked_query(message: &[u8]) -> Option<Query> {
+        let mut query = Query::default();
+        if !dns::parse_query(message, &mut query) || !uf_adblock::global().blocks(&query.name) {
+            return None;
+        }
+        uf_adblock::record_blocked(&query.name);
+        Some(query)
+    }
+
     /// The reply to a DNS query for a name on a protection list, addressed
     /// back to the application as if the resolver had sent it. None for
     /// every other query, which then goes on to the resolver untouched.
     fn blocked_dns_reply(data: &[u8], p: &Parsed) -> Option<Vec<u8>> {
-        let mut query = uf_proto::dns::Query::default();
-        if !uf_proto::dns::parse_query(&data[p.payload_offset..], &mut query)
-            || !uf_adblock::global().blocks(&query.name)
-        {
-            return None;
-        }
-        uf_adblock::record_blocked(&query.name);
+        let query = Self::blocked_query(&data[p.payload_offset..])?;
         let (client_port, server_port) = (
             packet::source_port(data, p),
             packet::destination_port(data, p),
@@ -586,16 +772,36 @@ pub struct Interceptor {
     worker: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Why the interceptor did not start, and whether only the user can fix it.
+pub struct StartError {
+    pub text: String,
+    pub needs_user: bool,
+}
+
+impl From<String> for StartError {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            needs_user: true,
+        }
+    }
+}
+
+fn open(filter: &str, priority: i16, flags: u64) -> Result<Divert, StartError> {
+    ffi::compile_filter(filter).map_err(|e| format!("WinDivert filtresi gecersiz {e}"))?;
+    Divert::open(filter, priority, flags).map_err(|e| StartError {
+        text: format!("WinDivert acilamadi: {}", ffi::open_error_text(&e)),
+        needs_user: e.needs_user(),
+    })
+}
+
 impl Interceptor {
-    pub fn start(settings: Settings, registries: Registries) -> Result<Self, String> {
+    pub fn start(settings: Settings, registries: Registries) -> Result<Self, StartError> {
         if !settings.valid() {
-            return Err("WinDivert port yapilandirmasi gecersiz".into());
+            return Err("WinDivert port yapilandirmasi gecersiz".to_owned().into());
         }
         let filter_text = settings.filter(registries.process_filter.as_deref());
-        ffi::compile_filter(&filter_text)
-            .map_err(|e| format!("WinDivert filtresi gecersiz {e}"))?;
-        let handle = Divert::open(&filter_text, PRIORITY, 0)
-            .map_err(|e| format!("WinDivert acilamadi: {}", ffi::open_error_text(&e)))?;
+        let handle = open(&filter_text, PRIORITY, 0)?;
 
         // A short queue absorbs scheduling jitter without retaining much live
         // traffic if the process is suspended. A refused parameter is not
@@ -614,15 +820,10 @@ impl Interceptor {
 
         let process_aware = settings.process_aware_quic_block(registries.process_filter.as_deref());
         let quic_drop = if settings.quic_mode == QuicMode::Block && !process_aware {
-            const QUIC_FILTER: &str = "udp and !loopback and ((outbound and udp.DstPort == 443) or \
+            const QUIC_FILTER: &str = "!impostor and !loopback and udp and \
+                                       ((outbound and udp.DstPort == 443) or \
                                        (inbound and udp.SrcPort == 443))";
-            ffi::compile_filter(QUIC_FILTER)
-                .map_err(|e| format!("WinDivert QUIC filtresi gecersiz {e}"))?;
-            Some(
-                Divert::open(QUIC_FILTER, PRIORITY + 1, ffi::FLAG_DROP).map_err(|e| {
-                    format!("QUIC filtresi acilamadi: {}", ffi::open_error_text(&e))
-                })?,
-            )
+            Some(open(QUIC_FILTER, PRIORITY + 1, ffi::FLAG_DROP)?)
         } else {
             None
         };
@@ -631,18 +832,20 @@ impl Interceptor {
         let processor = Arc::new(Processor::new(settings, registries));
         let running = Arc::new(AtomicBool::new(true));
         let fatal_error = Arc::new(AtomicU32::new(0));
+        let busy_since = Arc::new(AtomicU64::new(0));
         let worker = {
-            let (handle, processor, running, fatal) = (
+            let (handle, processor, running, fatal, busy) = (
                 handle.clone(),
                 processor.clone(),
                 running.clone(),
                 fatal_error.clone(),
+                busy_since.clone(),
             );
             std::thread::Builder::new()
                 .name("windivert".into())
                 .spawn(move || {
                     let looped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run(&handle, &processor, &running, &fatal)
+                        run(&handle, &processor, &running, &fatal, &busy)
                     }));
                     // A dead loop with an open handle captures packets nobody
                     // reinjects: report it so the engine fails open.
@@ -653,6 +856,8 @@ impl Interceptor {
                 })
                 .map_err(|e| format!("WinDivert thread baslatilamadi: {e}"))?
         };
+
+        watch(running.clone(), busy_since);
 
         let what = match settings.forced {
             Some(mode) => format!("sabit profil {mode:?}"),
@@ -729,7 +934,43 @@ impl Drop for Interceptor {
     }
 }
 
-fn run(handle: &Divert, processor: &Processor, running: &AtomicBool, fatal: &AtomicU32) {
+/// Ends the process when the packet loop holds on to one batch: what it
+/// captures would no longer leave this PC. Closing the driver handle lets
+/// traffic pass, and the supervisor starts a new engine. A thread of its own
+/// that takes no lock and writes no log, since either may be what hangs.
+fn watch(running: Arc<AtomicBool>, busy_since: Arc<AtomicU64>) {
+    std::thread::spawn(move || {
+        let (mut last, mut looks, mut was_running) = (0, 0, true);
+        // The loop holds the other reference; a stop has to wait for it too.
+        while Arc::strong_count(&busy_since) > 1 {
+            std::thread::sleep(Duration::from_secs(1));
+            let busy = busy_since.load(Ordering::Relaxed);
+            let still_running = running.load(Ordering::SeqCst);
+            // A stop counts anew: the service's own limit then ends the process
+            // first, as a stop and not as a crash Windows would restart.
+            looks = if busy != 0 && busy == last && still_running == was_running {
+                looks + 1
+            } else {
+                0
+            };
+            (last, was_running) = (busy, still_running);
+            if looks >= STALLED_LOOKS {
+                use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                // SAFETY: ends this process; `exit` would run handlers that can block.
+                let _ = unsafe { TerminateProcess(GetCurrentProcess(), 2) };
+            }
+        }
+    });
+}
+
+/// `busy_since`: when the current batch was taken up, 0 while waiting.
+fn run(
+    handle: &Divert,
+    processor: &Processor,
+    running: &AtomicBool,
+    fatal: &AtomicU32,
+    busy_since: &AtomicU64,
+) {
     let mut buffer = vec![0u8; MTU_MAX * BATCH];
     let mut addresses = [Address::default(); BATCH];
     let mut batch = Batch::default();
@@ -738,6 +979,7 @@ fn run(handle: &Divert, processor: &Processor, running: &AtomicBool, fatal: &Ato
     let sleep = |ms: u32| std::thread::sleep(Duration::from_millis(u64::from(ms)));
 
     while running.load(Ordering::SeqCst) {
+        busy_since.store(0, Ordering::Relaxed);
         let (received, count) = match handle.recv(&mut buffer, &mut addresses) {
             Ok(value) => value,
             Err(error) => {
@@ -769,6 +1011,7 @@ fn run(handle: &Divert, processor: &Processor, running: &AtomicBool, fatal: &Ato
 
         batch.clear();
         let now = now_ms();
+        busy_since.store(now, Ordering::Relaxed);
         let mut rest = &mut buffer[..received];
         for address in &addresses[..count] {
             if rest.is_empty() {
@@ -813,10 +1056,10 @@ impl SendAccounting {
     }
 }
 
-/// One send for the whole batch is the fast path. If it fails part-way, the
-/// packets before the failing one are already on the wire, so the rest are
-/// resent one by one: a single bad packet must not take its neighbours (other
-/// connections) down with it. Returns false when the engine must stop.
+/// One send for the whole batch is the fast path. If it fails, nothing says
+/// which packets went out, so all are sent again one by one: a lost one costs
+/// its connection a second, a repeated one nothing. Returns false when the
+/// engine must stop.
 fn send_batch(
     handle: &Divert,
     batch: &Batch,
@@ -825,33 +1068,12 @@ fn send_batch(
     sends: &mut SendAccounting,
 ) -> bool {
     let count = batch.addresses.len();
-    let mut next = 0;
-    if count > 1 {
-        match handle.send(&batch.bytes, &batch.addresses) {
-            Ok(()) => {
-                sends.failed = 0;
-                return true;
-            }
-            Err((_, sent)) => {
-                if !running.load(Ordering::SeqCst) {
-                    return false;
-                }
-                let mut covered = 0;
-                while next < count && covered + batch.lengths[next] <= sent {
-                    covered += batch.lengths[next];
-                    next += 1;
-                }
-                if covered != sent {
-                    next = 0; // unreliable count: resend all
-                }
-            }
-        }
+    if count > 1 && handle.send(&batch.bytes, &batch.addresses).is_ok() {
+        sends.failed = 0;
+        return true;
     }
-    let mut offset: usize = batch.lengths[..next].iter().sum();
-    for index in next..count {
-        if !running.load(Ordering::SeqCst) {
-            return false;
-        }
+    let mut offset = 0;
+    for index in 0..count {
         let packet = &batch.bytes[offset..offset + batch.lengths[index]];
         offset += batch.lengths[index];
         let address = std::slice::from_ref(&batch.addresses[index]);
@@ -861,7 +1083,7 @@ fn send_batch(
         let result = loop {
             match handle.send(packet, address) {
                 Ok(()) => break Ok(()),
-                Err((error, _))
+                Err(error)
                     if running.load(Ordering::SeqCst)
                         && recovery::should_retry_windivert_read(error, retries) =>
                 {
@@ -870,7 +1092,7 @@ fn send_batch(
                     )));
                     retries += 1;
                 }
-                Err((error, _)) => break Err(error),
+                Err(error) => break Err(error),
             }
         };
         match result {
@@ -908,7 +1130,8 @@ mod tests {
                 dns_proxy_port: DNS_PROXY,
                 quic_mode,
                 capture_dns: true,
-                filter_dns: false,
+                ad_block: false,
+                block_app_dns: false,
             },
             Registries {
                 datagrams: Arc::default(),
@@ -989,16 +1212,26 @@ mod tests {
             dns_proxy_port: 5353,
             quic_mode: QuicMode::Allow,
             capture_dns: true,
-            filter_dns: false,
+            ad_block: false,
+            block_app_dns: false,
         };
         assert_eq!(
             settings.filter(None),
-            "!loopback and ((tcp and ((outbound and tcp.DstPort == 443 and tcp.PayloadLength > 5 \
+            "!impostor and !loopback and ((tcp and ((outbound and tcp.DstPort == 443 and tcp.PayloadLength > 5 \
              and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x01) or (inbound and tcp.SrcPort \
              == 443 and (tcp.Syn or tcp.Rst or tcp.Fin or (tcp.PayloadLength > 5 and \
              tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x02))))) or (udp and outbound and \
              (udp.DstPort == 53 or udp.SrcPort == 5353)))"
         );
+        let forced = |mode| {
+            Settings {
+                forced: Some(mode),
+                ..settings
+            }
+            .filter(None)
+        };
+        assert!(forced(Mode::FakeAutoTtl).contains("tcp.SrcPort == 443 and tcp.Syn)"));
+        assert!(forced(Mode::ReverseOrder).contains("tcp.SrcPort == 443 and false)"));
         assert!(settings.valid());
         assert!(
             !Settings {
@@ -1208,6 +1441,24 @@ mod tests {
         let reflected = run_one(&p, packet.clone(), outbound());
         assert!(!reflected.addresses[0].outbound());
 
+        // A name only the router knows, and a dynamic update, go to it.
+        let local = dns_query("nas.lan", uf_proto::dns::TYPE_A).build();
+        let mut update = query.clone();
+        update[2] |= 5 << 3;
+        for query in [local, update] {
+            let packet = build(
+                false,
+                false,
+                ("10.0.0.5", 5556),
+                ("192.168.1.1", 53),
+                0,
+                &query,
+            );
+            let passed = run_one(&p, packet.clone(), outbound());
+            assert_eq!(passed.packet(0), &packet[..]);
+            assert!(passed.addresses[0].outbound());
+        }
+
         p.dns_bypass.store(true, Ordering::Relaxed);
         let passed = run_one(&p, packet.clone(), outbound());
         assert_eq!(passed.packet(0), &packet[..]);
@@ -1221,12 +1472,11 @@ mod tests {
         uf_adblock::global().replace(uf_adblock::parse_domains("ads.dns-test.example\n"));
         let mut p = processor(None, QuicMode::Allow);
         p.settings.capture_dns = false;
-        p.settings.filter_dns = true;
-        assert!(
-            p.settings
-                .filter(None)
-                .ends_with(" or (udp and outbound and udp.DstPort == 53))")
-        );
+        p.settings.ad_block = true;
+        assert!(p.settings.filter(None).ends_with(
+            " or (udp and outbound and udp.DstPort == 53) or \
+             (tcp and outbound and tcp.DstPort == 53 and tcp.PayloadLength > 2))"
+        ));
         let resolver = ("192.168.1.1", 53);
         let ask = |name: &str| {
             let query = dns_query(name, uf_proto::dns::TYPE_A).id(0x7777).build();
@@ -1257,6 +1507,91 @@ mod tests {
         assert_eq!(&answer[..2], &[0x77, 0x77]);
         assert_eq!(uf_proto::dns::inspect_response(answer).unwrap().answers, 1);
         assert_eq!(&answer[answer.len() - 4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_listed_name_asked_over_tcp_is_reset_and_others_pass() {
+        use uf_proto::testing::dns_query;
+        let _turn = LIST.lock().unwrap_or_else(|p| p.into_inner());
+        uf_adblock::global().replace(uf_adblock::parse_domains("ads.tcp-test.example\n"));
+        let mut p = processor(None, QuicMode::Allow);
+        p.settings.ad_block = true;
+        let ask = |name: &str| {
+            let query = dns_query(name, uf_proto::dns::TYPE_A).build();
+            let mut message = (query.len() as u16).to_be_bytes().to_vec();
+            message.extend(query);
+            let packet = build(false, true, CLIENT, ("9.9.9.9", 53), TCP_ACK, &message);
+            (run_one(&p, packet.clone(), outbound()), packet)
+        };
+        let (blocked, _) = ask("x.ads.tcp-test.example");
+        let (passed, original) = ask("www.tcp-test.example");
+        uf_adblock::global().replace(uf_adblock::DomainSet::new());
+
+        assert_eq!(passed.addresses.len(), 1);
+        assert_eq!(passed.packet(0), &original[..]);
+        assert_eq!(blocked.addresses.len(), 2);
+        let parsed = packet::parse(blocked.packet(1)).unwrap();
+        assert_eq!(
+            packet::tcp_flags(blocked.packet(1), &parsed),
+            TCP_RST | TCP_ACK
+        );
+        assert!(!blocked.addresses[1].outbound());
+    }
+
+    #[test]
+    fn applications_cannot_use_their_own_encrypted_dns() {
+        let syn = build(false, true, CLIENT, ("9.9.9.9", 853), TCP_SYN, b"");
+        let doq = build(false, false, CLIENT, ("9.9.9.9", 853), 0, b"x");
+        let doh3 = build(false, false, CLIENT, ("8.8.8.8", 443), 0, b"x");
+        let doh = build(false, true, CLIENT, ("1.1.1.1", 443), TCP_ACK, &hello());
+        let elsewhere = build(false, false, CLIENT, ("1.2.3.4", 443), 0, b"x");
+
+        // Allowed unless asked for.
+        let open = processor(None, QuicMode::Allow);
+        for packet in [&syn, &doq, &doh3, &doh] {
+            assert_eq!(
+                run_one(&open, packet.clone(), outbound()).packet(0),
+                &packet[..]
+            );
+        }
+
+        let settings = Settings {
+            block_app_dns: true,
+            ..open.settings
+        };
+        let mut p = Processor::new(settings, open.registries.clone());
+        assert_eq!(p.resolvers.len(), RESOLVERS.len());
+        p.owner = |_| Some(std::process::id() + 1);
+        p.dns_client = |_| true;
+        for packet in [&syn, &doq, &doh3, &doh] {
+            // Windows' own encrypted DNS is not cut.
+            assert_eq!(
+                run_one(&p, packet.clone(), outbound()).packet(0),
+                &packet[..]
+            );
+        }
+        p.dns_client = |_| false;
+        assert!(run_one(&p, doq, outbound()).addresses.is_empty());
+        assert!(run_one(&p, doh3, outbound()).addresses.is_empty());
+        assert_eq!(run_one(&p, elsewhere, outbound()).addresses.len(), 1);
+        assert_eq!(run_one(&p, doh.clone(), outbound()).addresses.len(), 2);
+
+        // The refused connection attempt is acknowledged, or the client's
+        // stack would ignore the reset and wait.
+        let out = run_one(&p, syn, outbound());
+        let parsed = packet::parse(out.packet(1)).unwrap();
+        let at = parsed.transport_offset + 8;
+        assert_eq!(out.packet(1)[at..at + 4], 1001u32.to_be_bytes());
+
+        // This engine's own DoH, and a connection nobody can be named for.
+        for owner in [
+            (|_| Some(std::process::id())) as fn(&Endpoint) -> Option<u32>,
+            |_| None,
+        ] {
+            p.owner = owner;
+            let out = run_one(&p, doh.clone(), outbound());
+            assert_eq!(out.packet(0), &doh[..]);
+        }
     }
 
     #[test]

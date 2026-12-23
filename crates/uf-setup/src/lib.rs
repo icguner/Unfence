@@ -125,7 +125,14 @@ fn deploy_and_verify(config: &mut Config, dir: &Path, client: &Client) -> bool {
 
     // Persist the rotated secret before the network check: a transient outage
     // must not strand an updated remote Worker with a lost secret.
-    if config.save_to(dir).is_err() {
+    // Setup takes minutes: only its own fields go into the file as it is now.
+    let mut current = Config::default();
+    current.load_from(dir);
+    current.account_id = config.account_id.clone();
+    current.worker_name = config.worker_name.clone();
+    current.worker_url = config.worker_url.clone();
+    current.shared_secret = config.shared_secret.clone();
+    if current.load_failed || current.save_to(dir).is_err() {
         eprintln!(
             "Worker yuklendi ama yeni gizli anahtar config'e kaydedilemedi.\n\
              Dosya izinlerini duzeltip --redeploy calistirin."
